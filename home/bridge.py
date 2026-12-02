@@ -145,7 +145,7 @@ def battery_info(serial: str):
 
 # --- 端末→PC クリップボード同期の補完 (Android 16 対策) ---
 #
-# Android 16 (Pixel 6a) では scrcpy-server (shell 権限) からの
+# Android 16 では scrcpy-server (shell 権限) からの
 # クリップボード読み取りが ClipboardService に null を返され、
 # 純正の GET_CLIPBOARD / autosync では端末→PC 方向が動かない。
 # 一方 com.android.shell は READ_CLIPBOARD_IN_BACKGROUND を保持して
@@ -168,7 +168,7 @@ def battery_info(serial: str):
 #
 # PC→端末方向の補完 (マルチユーザー対策):
 # scrcpy-server は shell = user 0 の文脈でクリップを設定するため、
-# 現在のユーザーが user 0 でない端末 (例: Pixel 6a は user 10 が
+# 現在のユーザーが user 0 でない端末 (例: user 10 が
 # 現在のユーザー) では、アプリ側に貼り付けが届かない。そこで制御
 # タップが観測した SET_CLIPBOARD のテキストを、setPrimaryClip で
 # 現在のユーザーへも書き込む。書き込み Parcel (ClipData) は
@@ -820,11 +820,11 @@ def rotate_device(serial: str):
     fixed-to-user-rotation の扱いは Android の世代で分ける:
     - 新しい Android (SDK 35 以上): 設定だけでは前面アプリ (ランチャー
       等) が要求する向きが優先され、横向きに固定しても表示が回らない
-      (Android 16 の Pixel 6a で実測)。cmd window
+      (Android 16 端末で実測)。cmd window
       fixed-to-user-rotation を有効にするとアプリの要求より
       user_rotation が優先され、実際に画面が回る。
     - 古い Android (SDK 34 以下): 設定だけで画面が回る (Android 12 の
-      Pixel 3a で実測)。逆に fixed を有効にすると、縦固定アプリ
+      端末で実測)。逆に fixed を有効にすると、縦固定アプリ
       (ランチャー) が横画面の中でレターボックス表示になり、横画面
       アプリも user_rotation の向きから動けなくなる。fixed は使わず、
       過去に有効化された残りがあれば既定へ戻して掃除する。"""
