@@ -1,0 +1,32 @@
+# ---- ビルド成果物・配布物 (GitHub Releases には Actions が添付する) ----
+/dist/
+native/remote-client
+*.o
+
+# ---- 依存パッケージ ----
+webapp/node_modules/
+webapp/dist/
+
+# ---- 実行時データ・秘密情報 ----
+# 中継のユーザーデータ (パスワードハッシュを含む)
+relay/users.json
+*.pem
+*.key
+# WireGuard の実設定 (鍵を含む。雛形は wireguard/README を参照)
+wireguard/*.conf
+# 家の PC 専用の systemd ユニット (実パス・実ユーザー名を含む。雛形は home/bridge.service)
+home/*.service
+!home/bridge.service
+
+# ---- 内部運用ツール ----
+# LAN 内アドレス・SSH 鍵パス・テスト用認証情報を含むため公開リポジトリに含めない
+tools/
+
+# ---- デザイン検討・検証用の一時物 ----
+mockups/
+verify_*.png
+verify_*.log
+
+__pycache__/
+*.pyc
+.DS_Store

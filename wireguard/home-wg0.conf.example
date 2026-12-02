@@ -1,0 +1,12 @@
+# 家の PC 側 WireGuard 設定のテンプレート。/etc/wireguard/wg0.conf に置く。
+# home/install.sh を使うと鍵生成と雛形の配置は自動で行われる (手で置く場合の参考)。
+# <...> は自分の値に置き換えること。アドレスは例示 (10.10.0.0/24)。
+[Interface]
+PrivateKey = <家のPCの秘密鍵 (wg genkey で生成)>
+Address = 10.10.0.2/24
+
+[Peer]
+PublicKey = <VPSの公開鍵>
+Endpoint = <VPSの公開IPまたはホスト名>:51820
+AllowedIPs = 10.10.0.1/32
+PersistentKeepalive = 25

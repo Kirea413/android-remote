@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>android-remote</title>
+<style>
+  html, body { height: 100%; }
+  body { font-family: sans-serif; background: #111; color: #eee; margin: 0; padding: 12px; box-sizing: border-box; display: flex; flex-direction: column; }
+  h1 { flex: none; }
+  #login, #panel { margin-bottom: 12px; flex: none; }
+  input, button { font-size: 15px; padding: 6px 10px; margin-right: 6px; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+  #screen { background: #000; touch-action: none; }
+  #status { color: #9c9; font-size: 13px; margin-top: 8px; white-space: pre-wrap; flex: none; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1 style="font-size:18px; margin:0 0 12px">android-remote</h1>
+
+<div id="login">
+  <input id="user" placeholder="ユーザー名" autocomplete="username">
+  <input id="pass" type="password" placeholder="パスワード" autocomplete="current-password">
+  <button id="loginBtn">ログイン</button>
+</div>
+
+<div id="panel" class="hidden">
+  <button id="connectBtn">接続</button>
+  <button id="backBtn">戻る</button>
+  <button id="homeBtn">ホーム</button>
+  <button id="powerBtn">電源</button>
+  <button id="dispBtn">画面を消灯</button>
+  <label class="opt"><input type="checkbox" id="invScroll"> スクロール反転</label>
+  <span id="who"></span>
+</div>
+
+<div id="stage">
+  <canvas id="screen" width="360" height="640"></canvas>
+</div>
+<div id="status"></div>
+
+<script src="app.js?v=5"></script>
+</body>
+</html>

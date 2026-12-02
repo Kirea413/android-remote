@@ -1,0 +1,5 @@
+android-remote installer channel marker.
+このファイルが実行ファイルと同じフォルダにあると、クライアントは
+自分を「インストーラー版」と判定し、アップデート時にインストーラー
+形式のアセット (android-remote-windows-installer.exe) を使う。
+ポータブル版には portable.marker が同梱される。

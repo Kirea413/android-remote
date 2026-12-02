@@ -1,0 +1,10 @@
+# VPS 側 WireGuard 設定のテンプレート。/etc/wireguard/wg0.conf に置く。
+# <...> は自分の値に置き換えること。アドレスは例示 (10.10.0.0/24)。
+[Interface]
+PrivateKey = <VPSの秘密鍵 (wg genkey で生成)>
+Address = 10.10.0.1/24
+ListenPort = 51820
+
+[Peer]
+PublicKey = <家のPCの公開鍵>
+AllowedIPs = 10.10.0.2/32

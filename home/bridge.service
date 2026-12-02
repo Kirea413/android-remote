@@ -1,0 +1,19 @@
+# bridge 用 systemd ユニットのテンプレート。
+# home/install.sh が @...@ を実環境の値に置き換えて
+# /etc/systemd/system/android-remote-bridge.service へ配置する。
+# 手で配置する場合は @RUN_USER@ / @REPO_DIR@ / @HOME_WG_ADDR@ を置き換えること。
+[Unit]
+Description=android-remote home bridge
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Environment=BRIDGE_LISTEN_HOST=@HOME_WG_ADDR@
+ExecStart=/usr/bin/python3 @REPO_DIR@/home/bridge.py
+Restart=always
+RestartSec=2
+# adb が使えるユーザーで動かすこと (plugdev グループ等)
+User=@RUN_USER@
+
+[Install]
+WantedBy=multi-user.target

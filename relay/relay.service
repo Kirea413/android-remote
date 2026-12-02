@@ -1,0 +1,16 @@
+[Unit]
+Description=android-remote relay
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Environment=RELAY_USERS=/etc/relay/users.json
+# -target は家側ブリッジの WireGuard 内アドレス。ここでは例示アドレス
+# (10.10.0.2) で書いてあるので、自分の WireGuard 構成に合わせて書き換えること。
+# 管理者ユーザー名を変える場合は Environment=AR_ADMIN_USER=<名前> を追加する。
+ExecStart=/usr/local/bin/relay serve -listen :8443 -https :8444 -target 10.10.0.2:5555 -web /usr/local/share/android-remote/web -cert /etc/relay/cert.pem -key /etc/relay/key.pem
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,182 @@
+# セルフホスト構築ガイド
+
+android-remote 一式を**自分の環境**に構築する手順。
+公開窓口 (relay) を自分の VPS に立て、家の PC の bridge と WireGuard でつなぎ、
+自分のアカウントでクライアントから接続できるようにするまでを扱う。
+
+値について: この文書に出てくるアドレスや名前はすべて**例示・プレースホルダ**
+(`<...>` や `10.10.0.0/24`)。自分の環境の値に置き換えること。
+実値 (秘密鍵、パスワード、users.json、実アドレス入りの設定) はリポジトリに
+コミットしないこと (`.gitignore` で主要なものは除外してある)。
+
+## 前提
+
+| 役割 | 必要なもの |
+|---|---|
+| VPS (relay) | Linux、パブリック IP (またはドメイン)、root/sudo、Go のビルド環境 (または別マシンでビルドしたバイナリ) |
+| 家の PC (bridge) | Linux (systemd)、Python 3、adb (Android platform-tools)、USB ポート |
+| Android 端末 | 開発者向けオプション有効化 + USB デバッグ許可 |
+| クライアント PC | Windows / Mac / Linux (ネイティブ版)、またはモダンブラウザ (Web 版) |
+
+## 全体構成と決める値
+
+```
+[クライアント] ── TCP 8443 (データ) / HTTPS 8444 (ログイン・Web) ──▶ [VPS: relay]
+                                                                        │ WireGuard (UDP 51820)
+                                                                        ▼
+[Android 端末] ◀── USB (adb / scrcpy-server) ── [家の PC: bridge (WG 内 :5555 で待ち受け)]
+```
+
+構築前に決める値 (例示はこの文書の既定):
+
+| 項目 | 例示 | 備考 |
+|---|---|---|
+| WireGuard ネットワーク | `10.10.0.0/24` | 好きなプライベート帯でよい |
+| VPS の WG アドレス | `10.10.0.1` | relay から見た bridge の向き先になる |
+| 家の PC の WG アドレス | `10.10.0.2` | bridge の待ち受けアドレス |
+| WireGuard ポート | UDP `51820` | VPS 側で開放が必要 |
+| relay の公開ポート | TCP `8443` / `8444` | VPS 側で開放が必要 |
+| 管理者ユーザー名 | `admin` | relay の環境変数 `AR_ADMIN_USER` で変更可 |
+| VPS の公開エンドポイント | `<VPSの公開IPまたはドメイン>` | クライアントの接続先 (host) になる |
+
+## 1. WireGuard: VPS 側
+
+```bash
+sudo apt-get install -y wireguard-tools
+wg genkey | sudo tee /etc/wireguard/vps.key >/dev/null   # VPS の秘密鍵 (ファイル外に出さない)
+```
+
+`wireguard/vps-wg0.conf.example` を `/etc/wireguard/wg0.conf` にコピーし、
+秘密鍵を埋める。`[Peer]` の家の PC の公開鍵は手順 4 で分かるので後で埋める。
+
+```bash
+sudo systemctl enable --now wg-quick@wg0
+sudo wg show   # インターフェースが上がっていること
+```
+
+ファイアウォール: VPS 側で **UDP 51820、TCP 8443、TCP 8444** を許可する。
+クラウドのセキュリティリスト / ネットワークセキュリティグループ側の設定も
+忘れずに (Oracle Cloud なら VCN のセキュリティリスト、他社なら相当のもの)。
+OS 側 (ufw 等) を使っている場合はそちらも。
+
+## 2. relay: ビルドと配置 (VPS)
+
+```bash
+cd relay
+go build -o relay .
+sudo install -m 0755 relay /usr/local/bin/relay
+```
+
+Web クライアントの配置 (relay が `-web` の場所を配信する):
+
+```bash
+cd ../webapp && npm ci && npm run build
+sudo mkdir -p /usr/local/share/android-remote/web
+sudo cp -r dist/* /usr/local/share/android-remote/web/
+```
+
+(簡易版でよければ `web/` の中身をそのままコピーしても動く。正本は `webapp/`。)
+
+TLS 証明書を `/etc/relay/` に置く。ドメインがある場合は Let's Encrypt 等の
+正規証明書を使う。IP 直結で試す場合は自己署名でも動く (ブラウザ警告と、
+ネイティブ版の証明書検証に注意。恒常運用は正規証明書推奨):
+
+```bash
+sudo mkdir -p /etc/relay
+sudo openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout /etc/relay/key.pem -out /etc/relay/cert.pem -days 365 \
+  -subj "/CN=<VPSの公開IPまたはドメイン>"
+```
+
+systemd ユニット: `relay/relay.service` を `/etc/systemd/system/relay.service`
+にコピーし、**`-target` を自分の家の PC の WG アドレスに書き換える**
+(例示の `10.10.0.2` のままなら書き換え不要)。管理者名を `admin` 以外にする
+場合は `Environment=AR_ADMIN_USER=<管理者名>` を追加する。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now relay
+journalctl -u relay -f   # 起動ログ (https: :8444 (TLS) / relay serve: tcp :8443 -> ...)
+```
+
+## 3. アカウント発行 (VPS)
+
+```bash
+sudo RELAY_USERS=/etc/relay/users.json /usr/local/bin/relay adduser <ユーザー名>
+# パスワードを対話入力 (8文字以上)。管理者にする名前は AR_ADMIN_USER と一致させること
+```
+
+- パスワードは PBKDF2 ハッシュで `/etc/relay/users.json` に保存される。
+- **注意**: relay が稼働中に別プロセスで `adduser` を実行すると、稼働中サーバーの
+  保存で上書きされることがある。稼働後のユーザー管理は Web 版 / ネイティブ版の
+  管理画面 (管理 API) から行うこと。CLI を使うのは初回発行時だけにする。
+
+## 4. 家の PC: bridge のセットアップ
+
+```bash
+git clone <このリポジトリ> ~/android-remote
+```
+
+scrcpy-server を用意する: scrcpy 公式リリースから **`home/bridge.py` の
+`SCRCPY_VERSION` と一致する版** (現在 3.3.1) の server バイナリを取得し、
+`home/scrcpy-server` として置く。
+
+Android 端末を USB 接続し、端末側で USB デバッグの許可ダイアログを承認して
+`adb devices` で `device` と出ることを確認する。
+
+常駐化 (鍵生成・wg0.conf 雛形・systemd 登録をまとめて行う):
+
+```bash
+cd ~/android-remote
+sudo WG_HOME_ADDR=10.10.0.2 WG_VPS_ADDR=10.10.0.1 \
+     VPS_ENDPOINT=<VPSの公開IPまたはドメイン> \
+     bash home/install.sh
+```
+
+- 表示される「このマシンの WireGuard 公開鍵」を、手順 1 の VPS 側
+  `/etc/wireguard/wg0.conf` の `[Peer]` に登録し、VPS で
+  `sudo systemctl restart wg-quick@wg0` する。
+- 家側 `/etc/wireguard/wg0.conf` の `PublicKey = <VPS_PUBLIC_KEY>` を VPS の
+  公開鍵に置き換え、`sudo systemctl restart wg-quick@wg0` する。
+- 疎通確認: 家の PC から `ping 10.10.0.1` (自分の VPS WG アドレス)、
+  `sudo wg show` で latest handshake があること。
+
+bridge 単体の確認: `systemctl status android-remote-bridge`、
+待ち受けは WG アドレスの 5555 番だけ (`ss -ltnp | grep 5555`)。
+
+## 5. クライアントから接続
+
+ネイティブ版 (Releases から自分の OS の配布物、または `native/build-*.sh` でビルド):
+
+- ログイン画面で host に `<VPSの公開IPまたはドメイン>`、手順 3 で作った
+  ユーザー名とパスワードを入れる。
+- `remote-client.ini` (実行ファイルと同じフォルダ) に
+  `host=<VPSの公開IPまたはドメイン>` と `user=<ユーザー名>` を書いておくと
+  入力済みの状態で起動する (パスワードは保存されない)。
+- ポートは既定で HTTPS 8444 / TCP 8443。変えた場合はクライアント側の
+  環境変数 `AR_HTTPS_PORT` / `AR_TCP_PORT` で合わせる。
+
+Web 版: ブラウザで `https://<VPSの公開IPまたはドメイン>:8444/` を開いてログイン。
+
+## 6. 動作確認チェックリスト
+
+- [ ] `wg show` の両側に latest handshake がある
+- [ ] relay のログにエラーが出ていない (`journalctl -u relay`)
+- [ ] クライアントでログインでき、デバイス一覧に端末が出る
+- [ ] 端末プレビューが更新される
+- [ ] 映像が流れ、タッチ・キーが効く
+- [ ] 家のルーターにインバウンドのポート開放を**していない**こと
+      (到達経路は WireGuard トンネルだけ、がこの構成の前提)
+
+## 7. 残る手作業・運用メモ
+
+- **クラウド側ファイアウォール**: UDP 51820 / TCP 8443 / TCP 8444 の許可は
+  VPS のプロバイダ側コンソールでも必要 (手順 1)。OS 側だけでは開かないことがある。
+- **DNS**: ドメインを使う場合は VPS を指す A レコードを用意する。証明書の
+  更新 (Let's Encrypt は certbot の renew と relay の再起動) も運用側の作業。
+- **Android 側の許可**: USB デバッグの RSA 許可は端末の画面で承認が要る。
+  端末を替えたら再承認。
+- **scrcpy-server の版**: bridge.py の `SCRCPY_VERSION` と server バイナリの版を
+  必ず一致させる。片方だけ上げると接続できない。
+- **管理者の付け替え**: `AR_ADMIN_USER` を変えると管理者権限を持つユーザーが
+  変わる。既存環境の再起動時は運用中の管理者名に合わせること。
