@@ -1246,6 +1246,31 @@ func readPassword() string {
 	return strings.TrimRight(line, "\r\n")
 }
 
+// corsMiddleware は公開 Web クライアント (GitHub Pages 等の別オリジン) から
+// API を呼べるようにするための CORS 対応。
+// 認証は Cookie ではなく Bearer トークン (ログインで発行し、クライアントが
+// ヘッダで提示) なので、Origin をそのまま許可しても Cookie 混同の危険はない。
+// ブラウザの preflight (OPTIONS) にはボディなしで即答する。
+// WebSocket (/ws) はブラウザ仕様上 CORS の対象外で、接続後の先頭メッセージで
+// トークンを検証するため、ここでは何もしない (ヘッダだけ付けて素通し)。
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: relay serve|adduser <name>|deluser <name>|listusers")
 	os.Exit(2)
@@ -1329,14 +1354,15 @@ func main() {
 		mux.HandleFunc("/ws", srv.handleWS)
 		mux.Handle("/", http.FileServer(http.Dir(*webDir)))
 
+		handler := corsMiddleware(mux)
 		go func() {
 			var err error
 			if *cert != "" {
 				log.Printf("https: %s (TLS)", *httpsAddr)
-				err = http.ListenAndServeTLS(*httpsAddr, *cert, *key, mux)
+				err = http.ListenAndServeTLS(*httpsAddr, *cert, *key, handler)
 			} else {
 				log.Printf("https: %s (平文! テスト以外では -cert を指定すること)", *httpsAddr)
-				err = http.ListenAndServe(*httpsAddr, mux)
+				err = http.ListenAndServe(*httpsAddr, handler)
 			}
 			log.Fatalf("https: %v", err)
 		}()
