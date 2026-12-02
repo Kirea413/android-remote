@@ -59,14 +59,14 @@ function touchMsg(action, x, y, buttons) {
   return b;
 }
 
-function keyMsg(action, keycode) {
+function keyMsg(action, keycode, meta) {
   const b = new ArrayBuffer(14);
   const v = new DataView(b);
   v.setUint8(0, MT.KEYCODE);
   v.setUint8(1, action);
   v.setUint32(2, keycode);
   v.setUint32(6, 0); // repeat
-  v.setUint32(10, 0); // metastate
+  v.setUint32(10, meta || 0); // metastate (META_SHIFT_ON=0x1 等。記号の Shift 併用に必須)
   return b;
 }
 
@@ -94,10 +94,11 @@ function backOrScreenOn() {
   sendControl(new Uint8Array([MT.BACK, 1]).buffer);
 }
 
-function tapKey(keycode) { sendControl(keyMsg(ACT.DOWN, keycode)); sendControl(keyMsg(ACT.UP, keycode)); }
+function tapKey(keycode, meta) { sendControl(keyMsg(ACT.DOWN, keycode, meta)); sendControl(keyMsg(ACT.UP, keycode, meta)); }
 $('backBtn').onclick = () => backOrScreenOn();
 $('homeBtn').onclick = () => tapKey(3);   // KEYCODE_HOME
 $('powerBtn').onclick = () => tapKey(26); // KEYCODE_POWER
+$('zenhanBtn').onclick = () => tapKey(211); // KEYCODE_ZENKAKU_HANKAKU=211: 端末IMEの半角/全角切替 (85はメディア再生/停止)
 
 // 端末側ディスプレイの電源 (scrcpy の SET_DISPLAY_POWER)。
 // 消灯しても映像配信は続く (パネルだけ消える)。
@@ -176,29 +177,50 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 const KEYMAP = {
   Enter: 66, Backspace: 67, Tab: 61, ' ': 62,
   ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22,
+  Delete: 112, PageUp: 92, PageDown: 93,
+  ZenkakuHankaku: 211, // 物理キーの半角/全角
   Escape: null, // 戻る扱い
 };
+/* 記号キー: 文字 → [Android キーコード, Shift 併用が要るか]。
+   端末側 IME が keycode + metastate から文字を決めるので US 配列の
+   物理キー位置に寄せる。これが無いと '-' (伸ばし棒) や ',' '.' が落ちる */
+const SYMBOLS = {
+  ',': [55, 0], '.': [56, 0], '-': [69, 0], '=': [70, 0],
+  '[': [71, 0], ']': [72, 0], '\\': [73, 0], ';': [74, 0],
+  "'": [75, 0], '/': [76, 0], '@': [77, 0], '`': [68, 0],
+  '#': [18, 0], '*': [17, 0], '+': [81, 0],
+  '!': [8, 1], '"': [75, 1], '$': [11, 1], '%': [12, 1],
+  '&': [14, 1], '(': [16, 1], ')': [7, 1], '_': [69, 1],
+  '~': [68, 1], '|': [73, 1], ':': [74, 1], '<': [55, 1],
+  '>': [56, 1], '?': [76, 1], '^': [13, 1], '{': [71, 1],
+  '}': [72, 1],
+};
+function keyEventFor(key) {
+  const mapped = KEYMAP[key];
+  if (mapped !== undefined) return [mapped, 0];
+  const sym = SYMBOLS[key];
+  if (sym) return sym;
+  if (key.length === 1) {
+    const c = key.toUpperCase().charCodeAt(0);
+    if (c >= 65 && c <= 90) return [c - 65 + 29, 0]; // A-Z
+    if (c >= 48 && c <= 57) return [c - 48 + 7, 0];  // 0-9
+  }
+  return undefined;
+}
+function metaOf(e, shift) {
+  return (e.shiftKey || shift ? 0x41 : 0) | (e.ctrlKey ? 0x3000 : 0) | (e.altKey ? 0x12 : 0);
+}
 window.addEventListener('keydown', (e) => {
   if (!controlWS || controlWS.readyState !== WebSocket.OPEN) return;
   if (e.target.tagName === 'INPUT') return;
   if (e.key === 'Escape') { backOrScreenOn(); e.preventDefault(); return; }
-  let code = KEYMAP[e.key];
-  if (code === undefined && e.key.length === 1) {
-    const c = e.key.toUpperCase().charCodeAt(0);
-    if (c >= 65 && c <= 90) code = c - 65 + 29;       // A-Z
-    else if (c >= 48 && c <= 57) code = c - 48 + 7;   // 0-9
-  }
-  if (code !== undefined && code !== null) { sendControl(keyMsg(ACT.DOWN, code)); e.preventDefault(); }
+  const k = keyEventFor(e.key);
+  if (k !== undefined && k[0] !== null) { sendControl(keyMsg(ACT.DOWN, k[0], metaOf(e, k[1]))); e.preventDefault(); }
 });
 window.addEventListener('keyup', (e) => {
   if (!controlWS || controlWS.readyState !== WebSocket.OPEN) return;
-  let code = KEYMAP[e.key];
-  if (code === undefined && e.key.length === 1) {
-    const c = e.key.toUpperCase().charCodeAt(0);
-    if (c >= 65 && c <= 90) code = c - 65 + 29;
-    else if (c >= 48 && c <= 57) code = c - 48 + 7;
-  }
-  if (code !== undefined && code !== null) sendControl(keyMsg(ACT.UP, code));
+  const k = keyEventFor(e.key);
+  if (k !== undefined && k[0] !== null) sendControl(keyMsg(ACT.UP, k[0], metaOf(e, k[1])));
 });
 
 // ---------- 映像ストリーム解析 + デコード ----------

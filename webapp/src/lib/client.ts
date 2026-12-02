@@ -444,7 +444,7 @@ const KEYMAP: Record<string, number> = {
   Enter: 66, Backspace: 67, Tab: 61, ' ': 62,
   ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22,
   Delete: 112, PageUp: 92, PageDown: 93,
-  ZenkakuHankaku: 85, // 物理キーの半角/全角 (端末IMEの切替キーコード)
+  ZenkakuHankaku: 211, // 物理キーの半角/全角 (KEYCODE_ZENKAKU_HANKAKU=211。85はメディア再生/停止)
 };
 
 /* 記号キー: 文字 → [Android キーコード, Shift 併用が要るか]。
@@ -760,7 +760,7 @@ export class RemoteClient {
 
   home() { this.tapKey(3); }   // KEYCODE_HOME
   power() { this.tapKey(26); } // KEYCODE_POWER
-  zenhan() { this.tapKey(85); } // KEYCODE_ZENKAKU_HANKAKU: 端末IMEの半角/全角切替
+  zenhan() { this.tapKey(211); } // KEYCODE_ZENKAKU_HANKAKU=211: 端末IMEの半角/全角切替
 
   // 端末側ディスプレイの電源 (scrcpy の SET_DISPLAY_POWER)。
   // 消灯しても映像配信は続く (パネルだけ消える)。

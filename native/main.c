@@ -3701,7 +3701,7 @@ static void do_action(int action, int arg) {
         case ACT_BACK: send_back(); break;
         case ACT_HOME: send_key_tap(3); break;
         case ACT_POWER: send_key_tap(26); break;
-        case ACT_ZENHAN: send_key_tap(85); break;  /* KEYCODE_ZENKAKU_HANKAKU: 端末IMEの半角/全角切替 */
+        case ACT_ZENHAN: send_key_tap(211); break;  /* KEYCODE_ZENKAKU_HANKAKU=211: 端末IMEの半角/全角切替 (85はメディア再生/停止なので不可) */
         case ACT_TEXT:
             ui_text_secret = false;
             ui_text_open = true;
