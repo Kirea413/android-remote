@@ -74,7 +74,7 @@ import {
   fetchSessionStatus,
   fetchUsers,
   isDirectMode,
-  keycodeFor,
+  keyEventFor,
   kickSession,
   login as apiLogin,
   loginDirect,
@@ -654,6 +654,9 @@ export default function App() {
       const t = e.target as HTMLElement
       return t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT'
     }
+    // 修飾キーを Android の metastate へ (SHIFT_ON|LEFT=0x41, CTRL_ON|LEFT=0x3000, ALT_ON|LEFT=0x12)
+    const metaOf = (e: KeyboardEvent, shift: boolean) =>
+      (e.shiftKey || shift ? 0x41 : 0) | (e.ctrlKey ? 0x3000 : 0) | (e.altKey ? 0x12 : 0)
     const down = (e: KeyboardEvent) => {
       const client = clientRef.current
       if (!client || isFormTarget(e)) return
@@ -662,17 +665,17 @@ export default function App() {
         e.preventDefault()
         return
       }
-      const code = keycodeFor(e.key)
-      if (code !== undefined) {
-        client.sendKey(ACT.DOWN, code)
+      const k = keyEventFor(e.key)
+      if (k !== undefined) {
+        client.sendKey(ACT.DOWN, k.code, metaOf(e, k.shift))
         e.preventDefault()
       }
     }
     const up = (e: KeyboardEvent) => {
       const client = clientRef.current
       if (!client || isFormTarget(e)) return
-      const code = keycodeFor(e.key)
-      if (code !== undefined) client.sendKey(ACT.UP, code)
+      const k = keyEventFor(e.key)
+      if (k !== undefined) client.sendKey(ACT.UP, k.code, metaOf(e, k.shift))
     }
     window.addEventListener('keydown', down)
     window.addEventListener('keyup', up)
@@ -1002,6 +1005,15 @@ export default function App() {
           >
             <Keyboard />
             文字入力
+          </Button>
+          <Button
+            variant="ghost"
+            className="h-11 justify-start md:h-9"
+            disabled={!connected}
+            onClick={act(() => client()?.zenhan())}
+          >
+            <ArrowRightLeft />
+            半角/全角
           </Button>
           <div className="flex items-center justify-between px-2 py-2">
             <Label htmlFor={`dispPower-${suffix}`} className="cursor-pointer">

@@ -510,12 +510,17 @@ static void send_touch(uint8_t action, int x, int y, uint32_t buttons) {
     else send_touch2(action, x, y, 0, buttons);                        /* MOVE */
 }
 
-static void send_key(uint8_t action, uint32_t keycode) {
+/* INJECT_KEYCODE: type(1) action(1) keycode u32 repeat u32 metastate u32 = 14。
+   metastate は Android の META_* (SHIFT_ON=0x1 等)。記号の Shift 併用に必須 */
+static void send_key_meta(uint8_t action, uint32_t keycode, uint32_t meta) {
     uint8_t b[14] = {0};
     b[0] = MT_KEYCODE; b[1] = action;
     wr32(b + 2, keycode);
+    wr32(b + 10, meta);
     ctrl_send(b, sizeof b);
 }
+
+static void send_key(uint8_t action, uint32_t keycode) { send_key_meta(action, keycode, 0); }
 
 static void send_key_tap(uint32_t keycode) { send_key(0, keycode); send_key(1, keycode); }
 
@@ -560,9 +565,15 @@ static void send_text(const char *text) {
     free(b);
 }
 
-static int android_keycode(SDL_Keycode k) {
+/* SDL キーシム → Android キーコード。Shift 併用が要る記号は *shift に 1 を返す。
+   端末側 IME (Gboard 等) が keycode + metastate から文字を決めるので、
+   記号は US 配列の物理キー位置に寄せる。これが無いと '-' (伸ばし棒) や
+   '、' '。' の元になる ',' '.' などが丸ごと落ちて入力できなかった */
+static int android_keycode_m(SDL_Keycode k, int *shift) {
+    *shift = 0;
     if (k >= SDLK_a && k <= SDLK_z) return 29 + (k - SDLK_a);
     if (k >= SDLK_0 && k <= SDLK_9) return 7 + (k - SDLK_0);
+    if (k >= SDLK_KP_1 && k <= SDLK_KP_9) return 145 + (k - SDLK_KP_1);
     switch (k) {
         case SDLK_RETURN: return 66;
         case SDLK_BACKSPACE: return 67;
@@ -573,9 +584,55 @@ static int android_keycode(SDL_Keycode k) {
         case SDLK_LEFT: return 21;
         case SDLK_RIGHT: return 22;
         case SDLK_HOME: return 3;
+        case SDLK_DELETE: return 112;   /* FORWARD_DEL */
+        case SDLK_PAGEUP: return 92;
+        case SDLK_PAGEDOWN: return 93;
+        case SDLK_KP_0: return 144;
+        case SDLK_KP_PERIOD: return 158;
+        case SDLK_KP_DIVIDE: return 154;
+        case SDLK_KP_MULTIPLY: return 155;
+        case SDLK_KP_MINUS: return 156;
+        case SDLK_KP_PLUS: return 157;
+        case SDLK_KP_ENTER: return 160;
+        case SDLK_KP_EQUALS: return 161;
+        /* 記号 (Shift なし) */
+        case ',': return 55;
+        case '.': return 56;
+        case '-': return 69;
+        case '=': return 70;
+        case '[': return 71;
+        case ']': return 72;
+        case '\\': return 73;
+        case ';': return 74;
+        case '\'': return 75;
+        case '/': return 76;
+        case '@': return 77;
+        case '`': return 68;
+        case '#': return 18;
+        case '*': return 17;
+        case '+': return 81;
+        /* 記号 (Shift 併用) */
+        case '!': *shift = 1; return 8;    /* 1 */
+        case '"': *shift = 1; return 75;   /* ' */
+        case '$': *shift = 1; return 11;   /* 4 */
+        case '%': *shift = 1; return 12;   /* 5 */
+        case '&': *shift = 1; return 14;   /* 7 */
+        case '(': *shift = 1; return 16;   /* 9 */
+        case ')': *shift = 1; return 7;    /* 0 */
+        case '_': *shift = 1; return 69;   /* - */
+        case '~': *shift = 1; return 68;   /* ` */
+        case '|': *shift = 1; return 73;   /* \ */
+        case ':': *shift = 1; return 74;   /* ; */
+        case '<': *shift = 1; return 55;   /* , */
+        case '>': *shift = 1; return 56;   /* . */
+        case '?': *shift = 1; return 76;   /* / */
+        case '^': *shift = 1; return 13;   /* 6 */
+        case '{': *shift = 1; return 71;   /* [ */
+        case '}': *shift = 1; return 72;   /* ] */
         default: return -1;
     }
 }
+
 
 static void set_status(const char *s); /* UI 節で定義 */
 
@@ -2122,7 +2179,7 @@ enum {
     ACT_TOG_INV, ACT_MODE, ACT_DEV_MENU, ACT_QUIT, ACT_SLIDER_BR, ACT_SLIDER_MS,
     ACT_ADMIN, ACT_TOG_ORIENT, ACT_DRAG_BAR, ACT_DRAG_PILL, ACT_DRAG_TR, ACT_TOG_ADB,
     ACT_TOG_AUDIO, ACT_UNLOCK, ACT_CYCLE_DEV, ACT_ROTATE, ACT_TOG_AUTOROT, ACT_TOG_ROTDEV,
-    ACT_THEME, ACT_UPDATE
+    ACT_THEME, ACT_UPDATE, ACT_ZENHAN
 };
 typedef struct { SDL_Rect r; int action; int arg; } Hit;
 static Hit hits[192];
@@ -2723,8 +2780,9 @@ static void draw_sidebar(int winW, int H) {
         {IC_POWER, "電源", ACT_POWER}, {IC_KEYBOARD, "文字入力", ACT_TEXT},
         {IC_LOCK, "ロック解除", ACT_UNLOCK},
         {IC_ROTATE_CW, "画面回転", ACT_ROTATE},
+        {IC_ARROW_LEFT_RIGHT, "半角/全角", ACT_ZENHAN},
     };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < (int)(sizeof ops / sizeof ops[0]); i++) {
         SDL_Rect row = {X, y, W, 36};
         ui_button(row, ops[i].icon, ops[i].label, 0, ops[i].act, 0);
         y += 38;
@@ -2843,8 +2901,10 @@ static void draw_console(int W, int H) {
     static const struct { int icon; const char *label; int act; } gops[] = {
         {IC_UNDO, "戻る", ACT_BACK}, {IC_HOME, "ホーム", ACT_HOME},
         {IC_POWER, "電源", ACT_POWER}, {IC_KEYBOARD, "文字入力", ACT_TEXT},
+        {IC_ARROW_LEFT_RIGHT, "半角/全角", ACT_ZENHAN},
+        {IC_LOCK, "ロック解除", ACT_UNLOCK},
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         SDL_Rect cell = {X + (i % 2) * (CW / 2 + 4) - (i % 2 ? 2 : 0), y + (i / 2) * 64, CW / 2 - 4, 58};
         fill_pc(cell, 10, P.raised);
         if (ui_hover(cell)) fill_pa(cell, 10, P.veil, 30);
@@ -2852,10 +2912,8 @@ static void draw_console(int W, int H) {
         draw_text(cell.x + cell.w / 2, cell.y + 34, gops[i].label, font12, COL_TEXT, 1);
         add_hit(cell, gops[i].act, 0);
     }
-    y += 136;
-    SDL_Rect unl = {X, y, CW / 2 - 4, 36};
-    ui_button(unl, IC_LOCK, "ロック解除", 0, ACT_UNLOCK, 0);
-    SDL_Rect rot = {X + CW / 2 + 4, y, CW / 2 - 4, 36};
+    y += 200;
+    SDL_Rect rot = {X, y, CW, 36};
     ui_button(rot, IC_ROTATE_CW, "画面回転", 0, ACT_ROTATE, 0);
     y += 44;
 
@@ -2972,12 +3030,13 @@ static void draw_floating(int W, int H) {
     /* フローティングツールバー (ドラッグで移動可、横/縦の切替可) */
     static const struct { int icon; int act; int style; } tb[] = {
         {IC_UNDO, ACT_BACK, 0}, {IC_HOME, ACT_HOME, 1}, {IC_POWER, ACT_POWER, 0},
-        {IC_KEYBOARD, ACT_TEXT, 0}, {IC_MONITOR, ACT_TOG_DISP, 0},
+        {IC_KEYBOARD, ACT_TEXT, 0}, {IC_ARROW_LEFT_RIGHT, ACT_ZENHAN, 0},
+        {IC_MONITOR, ACT_TOG_DISP, 0},
         {IC_ARROW_DOWN_UP, ACT_TOG_INV, 0}, {IC_RECT_H, ACT_TOG_ORIENT, 0},
         {IC_ROTATE_CW, ACT_ROTATE, 0},
         {IC_UNPLUG, ACT_DISCONNECT, 2},
     };
-    const int n = 9, bw = 46, gap = 4, div = 13;
+    const int n = 10, bw = 46, gap = 4, div = 13;
     int blen = n * bw + (n - 1) * gap + 2 * div + 16;
     int tw = fb_vertical ? 60 : blen;
     int th = fb_vertical ? blen : 60;
@@ -2990,7 +3049,7 @@ static void draw_floating(int W, int H) {
     stroke_pa(bar, 30, P.glass_stroke, 36);
     int cx = tx0 + 8, cy = ty + 7;
     for (int i = 0; i < n; i++) {
-        if (i == 3 || i == 8) {
+        if (i == 3 || i == 9) {
             if (fb_vertical) {
                 box_pa(tx0 + 17, cy + 2, tx0 + 43, cy + 2, P.veil, 40);
                 cy += div;
@@ -3642,6 +3701,7 @@ static void do_action(int action, int arg) {
         case ACT_BACK: send_back(); break;
         case ACT_HOME: send_key_tap(3); break;
         case ACT_POWER: send_key_tap(26); break;
+        case ACT_ZENHAN: send_key_tap(85); break;  /* KEYCODE_ZENKAKU_HANKAKU: 端末IMEの半角/全角切替 */
         case ACT_TEXT:
             ui_text_secret = false;
             ui_text_open = true;
@@ -5141,6 +5201,7 @@ int main(int argc, char **argv) {
                 else if (down && sym == SDLK_F7) ui_mode = MODE_C;
                 else if (down && sym == SDLK_F9) ui_mode = MODE_AR;
                 else if (down && sym == SDLK_F2) do_action(ACT_TOG_DISP, 0);
+                else if (down && sym == SDLK_F4) do_action(ACT_ZENHAN, 0);
                 else if (down && sym == SDLK_F10) do_action(ACT_UNLOCK, 0);
                 else if (down && sym == SDLK_r && (e.key.keysym.mod & KMOD_CTRL)) do_action(ACT_ROTATE, 0);
                 else if (down && sym == SDLK_TAB && (e.key.keysym.mod & KMOD_CTRL))
@@ -5188,8 +5249,16 @@ int main(int argc, char **argv) {
                         else send_back();
                     }
                 } else {
-                    int kc = android_keycode(sym);
-                    if (kc >= 0) send_key(down ? 0 : 1, (uint32_t)kc);
+                    int need_shift = 0;
+                    int kc = android_keycode_m(sym, &need_shift);
+                    if (kc >= 0) {
+                        Uint16 m = e.key.keysym.mod;
+                        uint32_t meta = 0;
+                        if ((m & KMOD_SHIFT) || need_shift) meta |= 0x1 | 0x40;  /* SHIFT_ON|LEFT */
+                        if (m & KMOD_CTRL) meta |= 0x1000 | 0x2000;              /* CTRL_ON|LEFT */
+                        if (m & KMOD_ALT) meta |= 0x2 | 0x10;                    /* ALT_ON|LEFT */
+                        send_key_meta(down ? 0 : 1, (uint32_t)kc, meta);
+                    }
                 }
             }
         }

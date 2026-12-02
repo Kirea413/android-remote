@@ -443,15 +443,37 @@ export async function fetchPreview(token: string, serial: string): Promise<Blob>
 const KEYMAP: Record<string, number> = {
   Enter: 66, Backspace: 67, Tab: 61, ' ': 62,
   ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22,
+  Delete: 112, PageUp: 92, PageDown: 93,
+  ZenkakuHankaku: 85, // 物理キーの半角/全角 (端末IMEの切替キーコード)
 };
 
-export function keycodeFor(key: string): number | undefined {
+/* 記号キー: 文字 → [Android キーコード, Shift 併用が要るか]。
+   端末側 IME (Gboard 等) が keycode + metastate から文字を決めるので、
+   記号は US 配列の物理キー位置に寄せる。これが無いと '-' (伸ばし棒) や
+   '、' '。' の元になる ',' '.' などが丸ごと落ちて入力できなかった */
+const SYMBOLS: Record<string, [number, boolean]> = {
+  ',': [55, false], '.': [56, false], '-': [69, false], '=': [70, false],
+  '[': [71, false], ']': [72, false], '\\': [73, false], ';': [74, false],
+  "'": [75, false], '/': [76, false], '@': [77, false], '`': [68, false],
+  '#': [18, false], '*': [17, false], '+': [81, false],
+  '!': [8, true], '"': [75, true], '$': [11, true], '%': [12, true],
+  '&': [14, true], '(': [16, true], ')': [7, true], '_': [69, true],
+  '~': [68, true], '|': [73, true], ':': [74, true], '<': [55, true],
+  '>': [56, true], '?': [76, true], '^': [13, true], '{': [71, true],
+  '}': [72, true],
+};
+
+export interface KeyStroke { code: number; shift: boolean }
+
+export function keyEventFor(key: string): KeyStroke | undefined {
   const mapped = KEYMAP[key];
-  if (mapped !== undefined) return mapped;
+  if (mapped !== undefined) return { code: mapped, shift: false };
+  const sym = SYMBOLS[key];
+  if (sym) return { code: sym[0], shift: sym[1] };
   if (key.length === 1) {
     const c = key.toUpperCase().charCodeAt(0);
-    if (c >= 65 && c <= 90) return c - 65 + 29; // A-Z
-    if (c >= 48 && c <= 57) return c - 48 + 7;  // 0-9
+    if (c >= 65 && c <= 90) return { code: c - 65 + 29, shift: false }; // A-Z
+    if (c >= 48 && c <= 57) return { code: c - 48 + 7, shift: false };  // 0-9
   }
   return undefined;
 }
@@ -714,20 +736,20 @@ export class RemoteClient {
     this.sendControl(b);
   }
 
-  sendKey(action: number, keycode: number) {
+  sendKey(action: number, keycode: number, meta = 0) {
     const b = new ArrayBuffer(14);
     const v = new DataView(b);
     v.setUint8(0, MT.KEYCODE);
     v.setUint8(1, action);
     v.setUint32(2, keycode);
-    v.setUint32(6, 0);  // repeat
-    v.setUint32(10, 0); // metastate
+    v.setUint32(6, 0);     // repeat
+    v.setUint32(10, meta); // metastate (META_SHIFT_ON=0x1 等。記号の Shift 併用に必須)
     this.sendControl(b);
   }
 
-  tapKey(keycode: number) {
-    this.sendKey(ACT.DOWN, keycode);
-    this.sendKey(ACT.UP, keycode);
+  tapKey(keycode: number, meta = 0) {
+    this.sendKey(ACT.DOWN, keycode, meta);
+    this.sendKey(ACT.UP, keycode, meta);
   }
 
   back() {
@@ -738,6 +760,7 @@ export class RemoteClient {
 
   home() { this.tapKey(3); }   // KEYCODE_HOME
   power() { this.tapKey(26); } // KEYCODE_POWER
+  zenhan() { this.tapKey(85); } // KEYCODE_ZENKAKU_HANKAKU: 端末IMEの半角/全角切替
 
   // 端末側ディスプレイの電源 (scrcpy の SET_DISPLAY_POWER)。
   // 消灯しても映像配信は続く (パネルだけ消える)。
