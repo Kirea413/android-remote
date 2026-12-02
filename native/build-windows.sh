@@ -10,6 +10,13 @@ OUT=${AR_OUT:-../dist/windows}
 REL=../dist/release
 VER=$(sed -n 's/^#define APP_VERSION "\(.*\)"$/\1/p' version.h)
 MG=x86_64-w64-mingw32
+# MSYS2 の新しい binutils は /mingw64/bin に接頭辞なしの名前しか置かない
+# (接頭辞付きは対象ディレクトリ配下のみ) ため、実在する方のコマンド名を使う。
+# Linux クロス環境では従来どおり接頭辞付きが選ばれる。
+pick() { if command -v "$1" >/dev/null 2>&1; then echo "$1"; else echo "$2"; fi; }
+WINDRES=$(pick $MG-windres windres)
+CC=$(pick $MG-gcc gcc)
+STRIP=$(pick $MG-strip strip)
 SDL2=$SDK/sdl2-x/SDL2-2.30.9/$MG
 TTF=$SDK/sdlttf-x/SDL2_ttf-2.22.0/$MG
 FF=$(echo $SDK/ffmpeg-x/ffmpeg-*)
@@ -19,10 +26,10 @@ CURL=$(echo $SDK/curl-x/curl-*)
 mkdir -p "$OUT"
 
 # アプリケーションマニフェスト (高DPI宣言) をリソース化する
-$MG-windres app.rc -O coff -o /tmp/app_res.o
+$WINDRES app.rc -O coff -o /tmp/app_res.o
 
 # SDL2_gfx は使わず、main.c が使う4関数だけの自前シム (gfx_shim.h) で置き換える
-$MG-gcc -O2 -DUSE_GFX_SHIM -DSDL_MAIN_HANDLED -mwindows -o "$OUT/remote-client.exe" main.c /tmp/app_res.o \
+$CC -O2 -DUSE_GFX_SHIM -DSDL_MAIN_HANDLED -mwindows -o "$OUT/remote-client.exe" main.c /tmp/app_res.o \
   -I"$SDL2/include" -I"$SDL2/include/SDL2" -I"$TTF/include" -I"$TTF/include/SDL2" -I"$FF/include" -I"$CURL/include" \
   -L"$SDL2/lib" -L"$TTF/lib" -L"$FF/lib" -L"$CURL/lib" \
   -lSDL2 -lSDL2_ttf -lavcodec -lavutil -lcurl -lws2_32 -lcrypt32 -lwldap32 -ladvapi32 \
@@ -35,7 +42,7 @@ cp "$TTF/bin/SDL2_ttf.dll" "$OUT/"
 cp "$FF"/bin/avcodec-*.dll "$FF"/bin/avutil-*.dll "$FF"/bin/swresample-*.dll "$OUT/"
 cp "$CURL/bin/libcurl-x64.dll" "$OUT/"
 # 公式DLLはデバッグ情報付きで巨大なため strip して配布サイズを抑える
-$MG-strip "$OUT/remote-client.exe" "$OUT"/*.dll
+$STRIP "$OUT/remote-client.exe" "$OUT"/*.dll
 
 # 設定ファイル (ホスト名・ユーザー名・テーマ。パスワードは保存されない)。
 # 配布先の既定値は環境変数 AR_DIST_HOST / AR_DIST_USER で渡す。
