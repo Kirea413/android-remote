@@ -51,10 +51,18 @@ $STRIP "$OUT/remote-client.exe" "$OUT"/*.dll
   echo "# android-remote 設定ファイル"
   echo "# このファイルが exe と同じフォルダにあると、ログイン画面に"
   echo "# 最初から入力された状態になります。書き換え・削除もできます。"
-  echo "# 設定できるのは host / user / theme だけです (パスワードは保存されません)。"
+  echo "# 中継モードで設定できるのは host / user / theme だけです"
+  echo "# (パスワードは保存されません)。"
   echo "# theme は auto (OS 追従) / light / dark。アプリ内の「外観」ボタンでも変わります。"
   if [ -n "${AR_DIST_HOST:-}" ]; then echo "host=$AR_DIST_HOST"; else echo "#host=example.com"; fi
   if [ -n "${AR_DIST_USER:-}" ]; then echo "user=$AR_DIST_USER"; else echo "#user=your-name"; fi
+  echo "#"
+  echo "# 直接接続モード (relay を介さず LAN 内の bridge へ直接つなぐ) の場合は"
+  echo "# 次の4行を有効にします。トークンは bridge 側の設定と一致させてください。"
+  echo "#mode=direct"
+  echo "#direct_host=192.168.1.10"
+  echo "#direct_port=5556"
+  echo "#direct_token=your-token"
 } > "$OUT/remote-client.ini"
 
 cat > "$OUT/README.txt" <<'EOF'

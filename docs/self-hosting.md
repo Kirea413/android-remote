@@ -18,6 +18,23 @@ android-remote 一式を**自分の環境**に構築する手順。
 | Android 端末 | 開発者向けオプション有効化 + USB デバッグ許可 |
 | クライアント PC | Windows / Mac / Linux (ネイティブ版)、またはモダンブラウザ (Web 版) |
 
+## 近道: セットアップスクリプト
+
+relay と bridge には対話式のセットアップスクリプトがあり、ビルド・
+値の入力・常駐化・アカウント発行 (relay) までを一通り行う。
+手作業で進める場合はこのガイドの以降の節が同じ内容になる。
+
+| 対象 | Linux / macOS | Windows |
+|---|---|---|
+| relay | `bash relay/setup.sh` | `powershell -ExecutionPolicy Bypass -File relay\setup.ps1` |
+| bridge | `bash home/setup.sh` | `powershell -ExecutionPolicy Bypass -File home\setup.ps1` |
+
+- bridge のセットアップは接続形態 (relay 経由 / 直接モード / 両方) を
+  選べる。直接モードだけなら WireGuard も relay も不要 (後述)。
+- 値はすべて対話入力か環境変数で渡す。スクリプト内に実値は書かれない。
+- WireGuard の鍵とトンネル設定だけはスクリプトの対象外
+  (手順 1 と手順 4、または `home/install.sh` で行う)。
+
 ## 全体構成と決める値
 
 ```
@@ -60,6 +77,9 @@ sudo wg show   # インターフェースが上がっていること
 OS 側 (ufw 等) を使っている場合はそちらも。
 
 ## 2. relay: ビルドと配置 (VPS)
+
+近道: `bash relay/setup.sh` (Windows は `relay\setup.ps1`) が
+ビルド・証明書・systemd 登録・管理者発行までを行う。以下は手作業の手順。
 
 ```bash
 cd relay
@@ -113,6 +133,10 @@ sudo RELAY_USERS=/etc/relay/users.json /usr/local/bin/relay adduser <ユーザ�
 
 ## 4. 家の PC: bridge のセットアップ
 
+近道: `bash home/setup.sh` (Windows は `home\setup.ps1`) が
+scrcpy-server の取得・値の入力・常駐化までを行う (WireGuard の
+設定だけは対象外)。以下は手作業の手順。
+
 ```bash
 git clone <このリポジトリ> ~/android-remote
 ```
@@ -158,6 +182,58 @@ bridge 単体の確認: `systemctl status android-remote-bridge`、
 
 Web 版: ブラウザで `https://<VPSの公開IPまたはドメイン>:8444/` を開いてログイン。
 
+## 5.5 直接接続モード (relay を介さない LAN 内接続)
+
+同じ LAN 内にいるときなど、relay と WireGuard を経由せずに
+クライアント (ネイティブ版) が bridge へ直接つなぐモード。
+
+```
+[クライアント (同一LAN)] ── TCP (直接、平文) ──▶ [家の PC: bridge (直接リスナー)]
+                                                        │ USB
+                                                        ▼
+                                                  [Android 端末]
+```
+
+### bridge 側の有効化 (既定は OFF)
+
+環境変数を2つ設定して bridge を起動するだけ:
+
+| 環境変数 | 意味 | 既定 |
+|---|---|---|
+| `BRIDGE_DIRECT_PORT` | 直接リスナーのポート。これを設定したときだけ有効 | (未設定=無効) |
+| `BRIDGE_DIRECT_TOKEN` | 共有トークン (必須)。空だと有効にならない | (なし) |
+| `BRIDGE_DIRECT_HOST` | 待ち受けアドレス | `0.0.0.0` |
+
+- systemd なら `home/bridge.service` のコメント例を外すか、
+  `home/setup.sh` / `home\setup.ps1` で「直接モード (または両方)」を選ぶ。
+- トークンは長いランダム文字列にすること (セットアップスクリプトは
+  自動生成する)。認証は接続の最初の行 `AUTH <token>` で行い、
+  一致しない接続は即座に切断される。
+- 認証が済んだ接続は、relay から来る接続とまったく同じ
+  先頭行プロトコル (LIST / DEVICE / SNAP / ROTATE / ADB) になる。
+  relay のアカウント・端末権限・排他ロックは介在しないので、
+  **トークンを知っている人は端末をフル操作できる**前提で扱うこと。
+  家の adb サーバーへの転送 (ADB) もトークンで開く点に注意。
+
+### クライアント側 (ネイティブ版)
+
+- ログイン画面で「直接接続」ピル (または Ctrl+M) を選び、
+  bridge のホスト・ポート・トークンを入力する。
+- CLI: `remote-client --direct <ホスト>[:<ポート>] --token <トークン>`
+  (トークンは環境変数 `AR_DIRECT_TOKEN` でも渡せる)
+- ini: `mode=direct` / `direct_host` / `direct_port` / `direct_token`
+- 映像・操作・音声・回転・プレビュー・adb 転送は relay 経由と同等に
+  動く。管理画面と管理コマンドは relay 専用なので直接モードでは
+  使えない。
+
+### 注意と対象外
+
+- **通信は平文** (暗号化は WireGuard / TLS が担う通常経路と違い、
+  直接モードには無い)。信頼できる LAN の中だけで使うこと。
+  ルーターでこのポートを外部に開放してはいけない。
+- **Web 版は直接モード対象外**: ブラウザは生 TCP を開けず、bridge は
+  HTTP/WebSocket を話さないため。Web 版を使う場合は relay 経由にする。
+
 ## 6. 動作確認チェックリスト
 
 - [ ] `wg show` の両側に latest handshake がある
@@ -167,6 +243,9 @@ Web 版: ブラウザで `https://<VPSの公開IPまたはドメイン>:8444/` �
 - [ ] 映像が流れ、タッチ・キーが効く
 - [ ] 家のルーターにインバウンドのポート開放を**していない**こと
       (到達経路は WireGuard トンネルだけ、がこの構成の前提)
+- [ ] (直接モードを使う場合) bridge のログに「直接接続モード ... で待受中」
+      が出ていて、クライアントからトークンで接続できること。
+      間違ったトークンが拒否されることも確認する
 
 ## 7. 残る手作業・運用メモ
 

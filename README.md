@@ -55,6 +55,31 @@
 4. 家の PC で `home/bridge.py` を常駐させ、Android を USB 接続する
 5. クライアント (ネイティブ / Web) から自分のアカウントでログインして接続する
 
+relay と bridge には対話式のセットアップスクリプトもある
+(`relay/setup.sh` / `relay/setup.ps1`、`home/setup.sh` / `home/setup.ps1`)。
+ビルド・値の入力・常駐化・アカウント発行までを一通り行う。
+
+## 直接接続モード (2026-12-02)
+
+同じ LAN 内では、relay と WireGuard を介さずにネイティブ版クライアントが
+bridge へ直接つなげる。
+
+- bridge 側は既定 OFF。環境変数 `BRIDGE_DIRECT_PORT` と
+  `BRIDGE_DIRECT_TOKEN` を設定したときだけ直接リスナーを開く
+  (トークンが空なら有効にならない)。
+- 認証は接続の最初の行 `AUTH <token>` (定数時間比較)。認証が済めば
+  relay からの接続と同じ先頭行プロトコルになる。アカウント・端末権限・
+  排他ロックは介在しないので、トークンの保持者はフル操作できる前提。
+- クライアント側はログイン画面のモード切替 (ピル / Ctrl+M)、
+  CLI `--direct <host[:port]> --token <token>`、ini の
+  `mode=direct` + `direct_host/direct_port/direct_token` で指定する。
+  映像・操作・音声・回転・プレビュー・adb 転送は relay 経由と同等。
+  管理画面・管理コマンドは relay 専用。
+- 通信は平文なので信頼できる LAN の中だけで使う。外部にポートを
+  開けてはいけない。
+- Web 版は対象外 (ブラウザは生 TCP を開けず、bridge は HTTP/WS を
+  話さないため)。
+
 ## 既知の注意
 
 - Oracle 無料枠の Ampere はリージョンによって「容量不足」で作れないことが多い。

@@ -30,10 +30,18 @@ cat > "$OUT/remote-client.ini" <<'EOF'
 # android-remote 設定ファイル
 # このファイルが実行ファイルと同じフォルダにあると、ログイン画面に
 # 最初から入力された状態になります。書き換え・削除もできます。
-# 設定できるのは host / user / theme だけです (パスワードは保存されません)。
+# 中継モードで設定できるのは host / user / theme だけです
+# (パスワードは保存されません)。
 # theme は auto (OS 追従) / light / dark。アプリ内の「外観」ボタンでも変わります。
 #host=example.com
 #user=your-name
+#
+# 直接接続モード (relay を介さず LAN 内の bridge へ直接つなぐ) の場合は
+# 次の4行を有効にします。トークンは bridge 側の設定と一致させてください。
+#mode=direct
+#direct_host=192.168.1.10
+#direct_port=5556
+#direct_token=your-token
 EOF
 
 cat > "$OUT/README.txt" <<'EOF'
@@ -45,6 +53,9 @@ android-remote クライアント (Linux版)
 - 同じフォルダの remote-client.ini に host と user を書いておくと、
 最初から入力された状態になります (パスワードは保存されません)
 - 接続先ホストを変えるときは、ログイン画面の「詳細設定」を開いてください
+- 同じ LAN 内の bridge へ直接つなぐ場合は、ログイン画面で「直接接続」
+(Ctrl+M で切替) を選び、ホスト・ポート・トークンを入力してください
+(bridge 側で直接モードが有効な場合のみ)
 2. 「接続」ボタン (または Enter) でデバイス一覧が開きます
 接続したい端末のカードをクリックすると、その端末の画面が開きます
 その他の操作は Windows 版と同じです

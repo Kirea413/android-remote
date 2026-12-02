@@ -31,6 +31,19 @@ SDL2 + FFmpeg (libavcodec) + libcurl の単一ファイル実装 (`main.c`)。
 端末は同時に1ユーザーしか使えない。他ユーザーが使用中の端末には
 接続できない (管理者は --force で割り込み可)。
 
+## 直接接続モード (relay を介さない)
+
+同じ LAN 内の bridge へ直接つなぐ (bridge 側で直接モードの有効化が必要)。
+
+```sh
+./remote-client --direct <bridgeのホスト>[:<ポート>] --token <トークン> [--device <serial>] [--list]
+```
+
+- トークンは環境変数 `AR_DIRECT_TOKEN` でも渡せる。ポート既定は 5556。
+- GUI ではログイン画面のモード切替 (ピル / Ctrl+M) から選べる。
+  ini なら `mode=direct` + `direct_host` / `direct_port` / `direct_token`。
+- 管理コマンドは直接モードでは使えない。
+
 ## Mac
 
 ```sh

@@ -10,6 +10,16 @@
  *   ポートは環境変数 AR_HTTPS_PORT (既定 8444) / AR_TCP_PORT (既定 8443)
  *   フォントは環境変数 AR_FONT で上書き可。
  *
+ * 直接接続モード (relay を介さず、LAN 内の bridge へ直接つなぐ):
+ *   remote-client --direct <bridgeのホスト>[:<ポート>] [--token <トークン>]
+ *                 [--device <serial>] [--list]
+ *     トークンは環境変数 AR_DIRECT_TOKEN でも渡せる。ポート既定は 5556。
+ *     bridge 側で直接モードを有効化 (BRIDGE_DIRECT_PORT /
+ *     BRIDGE_DIRECT_TOKEN) しておくこと。GUI ログイン画面でも
+ *     モード切替 (Ctrl+M / ピル) から選べ、ini の mode=direct と
+ *     direct_host / direct_port / direct_token でも指定できる。
+ *     直接モードでは管理コマンド (--users 等) と管理画面は使えない。
+ *
  * UI: 4レイアウト切替 (F5=左サイドバー / F6=フローティング / F7=コンソール / F9=右サイドバー)
  *   A サイドバー: 左にデバイス・操作・設定を集約 (Web版と同構成)
  *   B フローティング: 映像最大、下部に半透明ツールバー
@@ -141,6 +151,18 @@ static bool ctrl_recv_exact(sock_t s, void *buf, size_t len) {
     return true;
 }
 
+/* 受信タイムアウトを設定する (sec=0 で解除)。接続の挨拶フェーズで
+   相手が無言のまま固まるのを防ぐために使う */
+static void set_recv_timeout(sock_t s, int sec) {
+#ifdef _WIN32
+    DWORD tv = (DWORD)sec * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+#else
+    struct timeval tv = {sec, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+}
+
 /* ---------- ログイン / 端末一覧 (libcurl) ---------- */
 struct strbuf { char *data; size_t len; };
 static size_t curl_write(void *ptr, size_t size, size_t nmemb, void *ud) {
@@ -151,6 +173,14 @@ static size_t curl_write(void *ptr, size_t size, size_t nmemb, void *ud) {
     sb->len += n;
     sb->data[sb->len] = 0;
     return n;
+}
+
+/* strbuf へバイト列を足す (ソケット受信でも使うための素の追記) */
+static void sb_append(struct strbuf *sb, const void *ptr, size_t n) {
+    sb->data = realloc(sb->data, sb->len + n + 1);
+    memcpy(sb->data + sb->len, ptr, n);
+    sb->len += n;
+    sb->data[sb->len] = 0;
 }
 
 static CURL *curl_base(const char *url, struct strbuf *sb, struct curl_slist **hdr_out) {
@@ -199,6 +229,63 @@ static bool login(const char *host, int https_port, const char *user, const char
 
 bool g_admin_flag = false;
 static bool g_force = false; /* 管理者専用: 使用中でも割り込んで接続する */
+
+/* ---------- 直接接続モード (relay を介さない LAN 内直接接続) ----------
+   bridge の直接リスナーへ TCP で直接つなぐ。接続の最初に
+   "AUTH <token>\n" を送り、"OK" が返ったら、その接続は bridge の
+   先頭行プロトコル (LIST / DEVICE / SNAP / ROTATE / ADB) になる。
+   relay のアカウント認証・端末権限・排他ロックは介在しない。
+   通信は平文なので、信頼できる LAN の中だけで使うこと。 */
+static bool g_direct = false;
+static char g_direct_host[256] = "";
+static int g_direct_port = 5556;
+static char g_direct_token[256] = "";
+
+/* bridge の直接リスナーへ接続し、トークン認証まで済ませる。
+   失敗したら SOCK_INVALID。認証後の受信タイムアウトは解除して返す
+   (映像ストリーム等の長時間接続で使うため)。 */
+static sock_t direct_connect(void) {
+    sock_t s = tcp_connect(g_direct_host, g_direct_port);
+    if (s == SOCK_INVALID) return SOCK_INVALID;
+    set_recv_timeout(s, 10);
+    char line[320];
+    int n = snprintf(line, sizeof line, "AUTH %s\n", g_direct_token);
+    bool ok = n > 0 && send_all(s, line, (size_t)n);
+    char resp[64];
+    size_t r = 0;
+    if (ok) {
+        while (r < sizeof resp - 1) {
+            char ch;
+            if (recv(s, &ch, 1, 0) <= 0) { ok = false; break; }
+            if (ch == '\n') break;
+            resp[r++] = ch;
+        }
+    }
+    resp[r] = 0;
+    if (!ok || strcmp(resp, "OK") != 0) {
+        fprintf(stderr, "直接接続: 認証に失敗しました (%s)\n",
+                r ? resp : "応答なし");
+        CLOSESOCK(s);
+        return SOCK_INVALID;
+    }
+    set_recv_timeout(s, 0);
+    return s;
+}
+
+/* 直接モードの疎通確認 (認証 + LIST の応答が返れば true)。
+   ログイン画面の「接続」判定と CLI の事前確認で使う */
+static bool direct_probe(void) {
+    sock_t s = direct_connect();
+    if (s == SOCK_INVALID) return false;
+    set_recv_timeout(s, 10);
+    bool ok = send_all(s, "LIST\n", 5);
+    if (ok) {
+        char ch;
+        ok = recv(s, &ch, 1, 0) > 0 && ch == '['; /* 端末一覧 JSON の先頭 */
+    }
+    CLOSESOCK(s);
+    return ok;
+}
 
 /* 認証付きAPI (管理/セッション系)。成功したら応答本文を返す */
 static bool api_req(const char *host, int https_port, const char *token,
@@ -282,8 +369,62 @@ static bool json_bool_in(const char *begin, const char *end, const char *key, bo
     return false;
 }
 
-/* GET /devices で端末一覧を取得して g_devices を更新する */
+/* 端末一覧 JSON (bridge の LIST 応答そのもの。中継の /devices も同じ
+   形式を返す) を解釈して g_devices を更新する */
+static void parse_devices_json(const char *data, size_t len) {
+    g_num_devices = 0;
+    const char *p = data;
+    while ((p = strstr(p, "\"serial\"")) != NULL && g_num_devices < MAX_DEVICES) {
+        DevInfo *d = &g_devices[g_num_devices];
+        memset(d, 0, sizeof *d);
+        json_str(p, "\"serial\"", d->serial, sizeof d->serial);
+        json_str(p, "\"model\"", d->model, sizeof d->model);
+        json_str(p, "\"state\"", d->state, sizeof d->state);
+        /* battery / charging はこの端末のオブジェクト範囲内だけで探す */
+        const char *next = strstr(p + 9, "\"serial\"");
+        const char *obj_end = next ? next : data + len;
+        int batt = 0;
+        if (json_num_in(p, obj_end, "\"battery\"", &batt)) {
+            d->has_battery = true;
+            d->battery = batt;
+            bool chg = false;
+            if (json_bool_in(p, obj_end, "\"charging\"", &chg)) d->charging = chg;
+        }
+        if (d->serial[0]) g_num_devices++;
+        p += 9;
+    }
+}
+
+/* 直接モードの端末一覧取得: bridge へ "LIST" を送って JSON を読む */
+static bool fetch_devices_direct(void) {
+    sock_t s = direct_connect();
+    if (s == SOCK_INVALID) return false;
+    set_recv_timeout(s, 10);
+    struct strbuf sb = {0};
+    bool ok = false;
+    if (send_all(s, "LIST\n", 5)) {
+        char buf[8192];
+        for (;;) {
+            int n = recv(s, buf, sizeof buf, 0);
+            if (n <= 0) break;
+            sb_append(&sb, buf, (size_t)n);
+            if (sb.len > 0 && sb.data[sb.len - 1] == '\n') break;
+            if (sb.len > 262144) break;
+        }
+        if (sb.data && sb.len > 0) {
+            parse_devices_json(sb.data, sb.len);
+            ok = true;
+        }
+    }
+    free(sb.data);
+    CLOSESOCK(s);
+    return ok;
+}
+
+/* GET /devices で端末一覧を取得して g_devices を更新する
+   (直接モードでは bridge の LIST を直接読む) */
 static bool fetch_devices(const char *host, int https_port, const char *token) {
+    if (g_direct) return fetch_devices_direct();
     char url[512], auth[256];
     snprintf(url, sizeof url, "https://%s:%d/devices", host, https_port);
     snprintf(auth, sizeof auth, "Authorization: Bearer %s", token);
@@ -299,27 +440,7 @@ static bool fetch_devices(const char *host, int https_port, const char *token) {
     curl_slist_free_all(hdr);
     curl_easy_cleanup(c);
     if (rc != CURLE_OK || status != 200 || !sb.data) { free(sb.data); return false; }
-    g_num_devices = 0;
-    const char *p = sb.data;
-    while ((p = strstr(p, "\"serial\"")) != NULL && g_num_devices < MAX_DEVICES) {
-        DevInfo *d = &g_devices[g_num_devices];
-        memset(d, 0, sizeof *d);
-        json_str(p, "\"serial\"", d->serial, sizeof d->serial);
-        json_str(p, "\"model\"", d->model, sizeof d->model);
-        json_str(p, "\"state\"", d->state, sizeof d->state);
-        /* battery / charging はこの端末のオブジェクト範囲内だけで探す */
-        const char *next = strstr(p + 9, "\"serial\"");
-        const char *obj_end = next ? next : sb.data + sb.len;
-        int batt = 0;
-        if (json_num_in(p, obj_end, "\"battery\"", &batt)) {
-            d->has_battery = true;
-            d->battery = batt;
-            bool chg = false;
-            if (json_bool_in(p, obj_end, "\"charging\"", &chg)) d->charging = chg;
-        }
-        if (d->serial[0]) g_num_devices++;
-        p += 9;
-    }
+    parse_devices_json(sb.data, sb.len);
     free(sb.data);
     return true;
 }
@@ -961,6 +1082,37 @@ static void session_stop2(bool stop_adb) {
 
 static void session_stop(void) { session_stop2(true); }
 
+/* データ接続を1本張り、モード別の挨拶まで済ませる。
+   relay 経由: 中継へ "SESSION <token> <device> <role> <br> <ms> [force] [audio]"
+   直接モード: bridge へ認証のあと "DEVICE <device> <role> <br> <ms> <audio>"
+   役割はクライアント自身が宣言する (中継を挟むと到着順が保証できないため)。
+   g_force (管理者の割り込み) と音声有無は relay の SESSION 行でのみ伝える。
+   直接モードの音声有無は DEVICE 行の末尾フラグ (中継が送るのと同じ形)。 */
+static sock_t open_stream_conn(const char *role) {
+    char line[512];
+    if (g_direct) {
+        sock_t s = direct_connect();
+        if (s == SOCK_INVALID) return SOCK_INVALID;
+        snprintf(line, sizeof line, "DEVICE %s %s %d %d %d\n",
+                 g_cur_serial[0] ? g_cur_serial : "-", role,
+                 g_bitrate, g_maxsize, g_audio_active ? 1 : 0);
+        if (!send_all(s, line, strlen(line))) { CLOSESOCK(s); return SOCK_INVALID; }
+        return s;
+    }
+    sock_t s = tcp_connect(g_host, g_tcp_port);
+    if (s == SOCK_INVALID) return SOCK_INVALID;
+    char extra[32] = "";
+    /* g_force (管理者のみ) のときは force を付け、使用中でも割り込む。
+       音声ありのときは audio を付け、中継がブリッジへ伝える */
+    snprintf(extra, sizeof extra, "%s%s", g_force ? " force" : "",
+             g_audio_active ? " audio" : "");
+    snprintf(line, sizeof line, "SESSION %s %s %s %d %d%s\n",
+             g_token, g_cur_serial[0] ? g_cur_serial : "-", role,
+             g_bitrate, g_maxsize, extra);
+    if (!send_all(s, line, strlen(line))) { CLOSESOCK(s); return SOCK_INVALID; }
+    return s;
+}
+
 static bool session_start2(const char *serial, bool keep_adb) {
     session_stop2(!keep_adb);
     /* 前セッションの拒否理由はここで消す (旧スレッドは session_stop2 で
@@ -970,42 +1122,25 @@ static bool session_start2(const char *serial, bool keep_adb) {
     if (serial && serial[0]) snprintf(g_cur_serial, sizeof g_cur_serial, "%s", serial);
 
     g_audio_active = ui_audio_on;
-    char extra[32] = "";
-    /* g_force (管理者のみ) のときは force を付け、使用中でも割り込む。
-       音声ありのときは audio を付け、中継がブリッジへ伝える */
-    snprintf(extra, sizeof extra, "%s%s", g_force ? " force" : "",
-             g_audio_active ? " audio" : "");
 
-    video_sock = tcp_connect(g_host, g_tcp_port);
+    video_sock = open_stream_conn("video");
     if (video_sock == SOCK_INVALID) { fprintf(stderr, "映像接続失敗\n"); return false; }
-    char line[384];
-    /* 役割はクライアント自身が宣言する (中継を挟むと到着順が保証できないため) */
-    snprintf(line, sizeof line, "SESSION %s %s video %d %d%s\n",
-             g_token, g_cur_serial[0] ? g_cur_serial : "-", g_bitrate, g_maxsize, extra);
-    send_all(video_sock, line, strlen(line));
 
     if (g_audio_active) {
-        audio_sock = tcp_connect(g_host, g_tcp_port);
+        audio_sock = open_stream_conn("audio");
         if (audio_sock == SOCK_INVALID) {
             fprintf(stderr, "音声接続失敗 (音声なしで続行)\n");
             g_audio_active = false;
-        } else {
-            snprintf(line, sizeof line, "SESSION %s %s audio %d %d%s\n",
-                     g_token, g_cur_serial[0] ? g_cur_serial : "-", g_bitrate, g_maxsize, extra);
-            send_all(audio_sock, line, strlen(line));
         }
     }
 
-    ctrl_sock = tcp_connect(g_host, g_tcp_port);
+    ctrl_sock = open_stream_conn("control");
     if (ctrl_sock == SOCK_INVALID) {
         fprintf(stderr, "操作接続失敗\n");
         CLOSESOCK(video_sock); video_sock = SOCK_INVALID;
         if (audio_sock != SOCK_INVALID) { CLOSESOCK(audio_sock); audio_sock = SOCK_INVALID; }
         return false;
     }
-    snprintf(line, sizeof line, "SESSION %s %s control %d %d%s\n",
-             g_token, g_cur_serial[0] ? g_cur_serial : "-", g_bitrate, g_maxsize, extra);
-    send_all(ctrl_sock, line, strlen(line));
 
     ThreadArg *ta = malloc(sizeof *ta);
     ta->s = video_sock;
@@ -1127,15 +1262,29 @@ static void splice_socks(sock_t a, sock_t b) {
     }
 }
 
-static int adb_conn_thread(void *ud) {
-    sock_t client = ((AdbConn *)ud)->client;
-    free(ud);
+/* adb 転送用の上流接続を1本張る
+   (relay 経由: "SESSION ... adb" / 直接モード: 認証のあと "ADB") */
+static sock_t open_adb_conn(void) {
+    if (g_direct) {
+        sock_t s = direct_connect();
+        if (s == SOCK_INVALID) return SOCK_INVALID;
+        if (!send_all(s, "ADB\n", 4)) { CLOSESOCK(s); return SOCK_INVALID; }
+        return s;
+    }
     sock_t up = tcp_connect(g_host, g_tcp_port);
-    if (up == SOCK_INVALID) { CLOSESOCK(client); return 0; }
+    if (up == SOCK_INVALID) return SOCK_INVALID;
     char line[384];
     snprintf(line, sizeof line, "SESSION %s %s adb\n",
              g_token, g_cur_serial[0] ? g_cur_serial : "-");
-    if (!send_all(up, line, strlen(line))) { CLOSESOCK(up); CLOSESOCK(client); return 0; }
+    if (!send_all(up, line, strlen(line))) { CLOSESOCK(up); return SOCK_INVALID; }
+    return up;
+}
+
+static int adb_conn_thread(void *ud) {
+    sock_t client = ((AdbConn *)ud)->client;
+    free(ud);
+    sock_t up = open_adb_conn();
+    if (up == SOCK_INVALID) { CLOSESOCK(client); return 0; }
     splice_socks(client, up);
     CLOSESOCK(client);
     CLOSESOCK(up);
@@ -1273,15 +1422,9 @@ static bool run_adb_cmd(const char *path, const char *args) {
 #endif
 }
 
-/* 中継経由で家の adb サーバーへ接続する */
+/* 中継経由 (または直接モード) で家の adb サーバーへ接続する */
 static sock_t adb_remote_connect(void) {
-    sock_t up = tcp_connect(g_host, g_tcp_port);
-    if (up == SOCK_INVALID) return SOCK_INVALID;
-    char line[384];
-    snprintf(line, sizeof line, "SESSION %s %s adb\n",
-             g_token, g_cur_serial[0] ? g_cur_serial : "-");
-    if (!send_all(up, line, strlen(line))) { CLOSESOCK(up); return SOCK_INVALID; }
-    return up;
+    return open_adb_conn();
 }
 
 /* adb サーバーへ1回だけ問い合わせて OKAY ペイロードを取る (malloc して返す) */
@@ -2215,6 +2358,46 @@ static SDL_mutex *preview_mu = NULL;
 static volatile bool preview_busy = false;
 static Uint32 preview_last_start = 0;
 
+/* 直接モードのプレビュー取得: bridge の "SNAP <serial>" で PNG を取る。
+   応答は "OK <bytes>\n" + PNG バイト列 (中継の /preview と同じ中身) */
+static bool fetch_preview_direct(const char *serial, struct strbuf *sb) {
+    sock_t s = direct_connect();
+    if (s == SOCK_INVALID) return false;
+    set_recv_timeout(s, 15);
+    char line[256];
+    snprintf(line, sizeof line, "SNAP %s\n", serial);
+    bool ok = false;
+    if (send_all(s, line, strlen(line))) {
+        char head[64];
+        size_t hn = 0;
+        bool head_ok = false;
+        while (hn < sizeof head - 1) {
+            char ch;
+            if (recv(s, &ch, 1, 0) <= 0) break;
+            if (ch == '\n') { head_ok = true; break; }
+            head[hn++] = ch;
+        }
+        head[hn] = 0;
+        long total = -1;
+        if (head_ok && sscanf(head, "OK %ld", &total) == 1 &&
+            total > 0 && total <= 32L * 1024 * 1024) {
+            char buf[16384];
+            long got = 0;
+            ok = true;
+            while (got < total) {
+                long want = total - got;
+                if (want > (long)sizeof buf) want = (long)sizeof buf;
+                int r = recv(s, buf, (int)want, 0);
+                if (r <= 0) { ok = false; break; }
+                sb_append(sb, buf, (size_t)r);
+                got += r;
+            }
+        }
+    }
+    CLOSESOCK(s);
+    return ok;
+}
+
 static int preview_fetch_thread(void *ud) {
     (void)ud;
     char serials[MAX_DEVICES][128];
@@ -2226,10 +2409,16 @@ static int preview_fetch_thread(void *ud) {
         }
     }
     for (int k = 0; k < n; k++) {
-        char path[256];
-        snprintf(path, sizeof path, "/preview?device=%s", serials[k]);
         struct strbuf sb = {0};
-        if (!api_req(g_host, g_https_port, g_token, path, NULL, &sb)) { free(sb.data); continue; }
+        bool got;
+        if (g_direct) {
+            got = fetch_preview_direct(serials[k], &sb);
+        } else {
+            char path[256];
+            snprintf(path, sizeof path, "/preview?device=%s", serials[k]);
+            got = api_req(g_host, g_https_port, g_token, path, NULL, &sb);
+        }
+        if (!got) { free(sb.data); continue; }
         if (sb.len < 8 || memcmp(sb.data, "\x89PNG\r\n\x1a\n", 8) != 0) { free(sb.data); continue; }
         int w, h, ch;
         unsigned char *px = stbi_load_from_memory((const unsigned char *)sb.data, (int)sb.len, &w, &h, &ch, 4);
@@ -3184,25 +3373,38 @@ static void cycle_device(int dir) {
 
 /* 端末回転をブリッジへ依頼するワーカー。中継へ cmd 接続を張り、
    "SESSION <token> <serial> cmd" + "ROTATE" を送ると、ブリッジが
-   家の PC のローカル adb で回転を実行し、"OK <n>" が返ってくる。
+   家の PC のローカル adb で回転を実行し、"OK <n>" が返ってくる
+   (直接モードでは bridge へ "ROTATE <serial>" を直接送る)。
    クライアント側の adb は一切使わない (adb転送 OFF でも動く)。 */
 static int rotate_cmd_thread(void *ud) {
     (void)ud;
     int result = -1;
-    snprintf(rot_err, sizeof rot_err, "中継へ接続できませんでした");
-    sock_t s = tcp_connect(g_host, g_tcp_port);
+    const char *peer = g_direct ? "ブリッジ" : "中継";
+    snprintf(rot_err, sizeof rot_err, "%sへ接続できませんでした", peer);
+    /* relay 経由: cmd 接続で "ROTATE" を送る (中継が "ROTATE <serial>" に変換)。
+       直接モード: 認証のあと bridge へ "ROTATE <serial>" を直接送る。
+       応答形式 ("OK <n>" / "ERR <理由>") はどちらも同じ */
+    sock_t s;
+    char line[512];
+    bool sent = false;
+    if (g_direct) {
+        s = direct_connect();
+        if (s != SOCK_INVALID) {
+            set_recv_timeout(s, 8);
+            snprintf(line, sizeof line, "ROTATE %s\n", rot_serial);
+            sent = send_all(s, line, strlen(line));
+        }
+    } else {
+        s = tcp_connect(g_host, g_tcp_port);
+        if (s != SOCK_INVALID) {
+            set_recv_timeout(s, 8);
+            snprintf(line, sizeof line, "SESSION %s %s cmd\n", g_token, rot_serial);
+            sent = send_all(s, line, strlen(line)) && send_all(s, "ROTATE\n", 7);
+        }
+    }
     if (s != SOCK_INVALID) {
-#ifdef _WIN32
-        DWORD tv = 8000;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
-#else
-        struct timeval tv = {8, 0};
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-#endif
-        char line[512];
-        snprintf(line, sizeof line, "SESSION %s %s cmd\n", g_token, rot_serial);
-        snprintf(rot_err, sizeof rot_err, "中継から応答がありませんでした");
-        if (send_all(s, line, strlen(line)) && send_all(s, "ROTATE\n", 7)) {
+        snprintf(rot_err, sizeof rot_err, "%sから応答がありませんでした", peer);
+        if (sent) {
             char resp[256];
             size_t n = 0;
             while (n < sizeof resp - 1) {
@@ -3219,7 +3421,7 @@ static int rotate_cmd_thread(void *ud) {
                 /* ブリッジ/中継の拒否理由をそのまま拾う */
                 snprintf(rot_err, sizeof rot_err, "%s", resp + 3 + (resp[3] == ' ' ? 1 : 0));
             } else if (n > 0) {
-                snprintf(rot_err, sizeof rot_err, "中継の応答が不正です (%s)", resp);
+                snprintf(rot_err, sizeof rot_err, "%sの応答が不正です (%s)", peer, resp);
             }
         }
         CLOSESOCK(s);
@@ -3969,21 +4171,36 @@ static void draw_admin_overlay(int W, int H) {
 }
 
 /* ---------- GUI ログイン画面 ---------- */
-/* 項目: 0=ユーザー名 1=パスワード 2=接続先ホスト (詳細設定の中) */
+/* 項目は接続モードで変わる:
+   中継モード:   0=ユーザー名 1=パスワード 2=接続先ホスト (詳細設定の中)
+   直接モード:   0=接続先ホスト 1=トークン 2=ポート (全部表示)
+   どちらのモードでも項目1が秘密 (マスク表示) */
 static char lg_host[256] = "";
 static char lg_user[128] = "";
 static char lg_pass[256] = "";
+static char lg_dhost[256] = "";    /* 直接モードの接続先ホスト */
+static char lg_dport[16] = "5556"; /* 直接モードのポート (文字列で編集) */
+static char lg_dtoken[256] = "";   /* 直接モードのトークン */
+static int lg_mode = 0;            /* 0=中継サーバー経由 1=直接接続 */
 static int lg_focus = 0;
 static char lg_error[256] = "";
 static bool lg_busy = false;
 static bool lg_adv = false; /* 詳細設定 (ホスト入力) を開いているか */
 static SDL_Rect lg_rects[3];
 static SDL_Rect lg_btn, lg_adv_rect;
+static SDL_Rect lg_mode_rects[2]; /* モード切替ピルの当たり判定 */
 
-static char *lg_field(int i) { return i == 0 ? lg_user : i == 1 ? lg_pass : lg_host; }
+static char *lg_field(int i) {
+    if (lg_mode == 1) return i == 0 ? lg_dhost : i == 1 ? lg_dtoken : lg_dport;
+    return i == 0 ? lg_user : i == 1 ? lg_pass : lg_host;
+}
 static size_t lg_cap(int i) {
+    if (lg_mode == 1)
+        return i == 0 ? sizeof lg_dhost : i == 1 ? sizeof lg_dtoken : sizeof lg_dport;
     return i == 0 ? sizeof lg_user : i == 1 ? sizeof lg_pass : sizeof lg_host;
 }
+/* マスク表示する秘密文字列 (中継=パスワード / 直接=トークン) */
+static const char *lg_secret(void) { return lg_mode == 1 ? lg_dtoken : lg_pass; }
 static int utf8_count(const char *s) {
     int n = 0;
     for (; *s; s++) if ((*s & 0xC0) != 0x80) n++;
@@ -4037,10 +4254,10 @@ static void lg_set_focus(int i) {
     lg_focus = i;
     lg_caret = lg_anchor = (int)strlen(lg_field(i));
 }
-/* 表示文字列 (パスワードはマスク) を作る */
+/* 表示文字列 (秘密の項目はマスク) を作る */
 static void lg_disp(int idx, char *out, size_t cap) {
     if (idx == 1) {
-        int n = utf8_count(lg_pass);
+        int n = utf8_count(lg_secret());
         if (n > (int)cap - 1) n = (int)cap - 1;
         memset(out, '*', n);
         out[n] = 0;
@@ -4051,9 +4268,10 @@ static void lg_disp(int idx, char *out, size_t cap) {
 /* 元のバイト位置 -> 表示文字列でのバイト位置 (マスク時は文字数) */
 static int lg_disp_pos(int idx, int bytepos) {
     if (idx != 1) return bytepos;
+    const char *sec = lg_secret();
     int c = 0;
-    for (int i = 0; i < bytepos && lg_pass[i]; i++)
-        if ((lg_pass[i] & 0xC0) != 0x80) c++;
+    for (int i = 0; i < bytepos && sec[i]; i++)
+        if ((sec[i] & 0xC0) != 0x80) c++;
     return c;
 }
 static int str_w_prefix(const char *s, int nbytes, TTF_Font *f) {
@@ -4083,7 +4301,9 @@ static int lg_pos_from_x(int idx, SDL_Rect fr, int mx) {
 
 /* 設定ファイル remote-client.ini の場所 (exe と同じフォルダ優先)。
  * 書式: 1行に host=... / user=... / theme=... (# や ; で始まる行はコメント)。
- * 保存できるのはホスト名・ユーザー名・テーマだけ (パスワードは保存しない)。 */
+ * 中継モードのパスワードは保存しない。直接モードでは mode=direct と
+ * direct_host / direct_port / direct_token も書ける (トークンは bridge と
+ * 共有する合言葉で、セットアップが書き込む想定)。 */
 static void ini_path(char *path, size_t cap) {
     snprintf(path, cap, "remote-client.ini");
 #ifdef _WIN32
@@ -4140,6 +4360,16 @@ static void load_config(void) {
         if (strcmp(key, "host") == 0) snprintf(lg_host, sizeof lg_host, "%s", val);
         else if (strcmp(key, "user") == 0 || strcmp(key, "username") == 0)
             snprintf(lg_user, sizeof lg_user, "%s", val);
+        else if (strcmp(key, "mode") == 0) {
+            if (strcmp(val, "direct") == 0) lg_mode = 1;
+            else if (strcmp(val, "relay") == 0) lg_mode = 0;
+        }
+        else if (strcmp(key, "direct_host") == 0)
+            snprintf(lg_dhost, sizeof lg_dhost, "%s", val);
+        else if (strcmp(key, "direct_port") == 0)
+            snprintf(lg_dport, sizeof lg_dport, "%s", val);
+        else if (strcmp(key, "direct_token") == 0)
+            snprintf(lg_dtoken, sizeof lg_dtoken, "%s", val);
         else if (strcmp(key, "theme") == 0) {
             if (strcmp(val, "dark") == 0) g_theme_pref = 2;
             else if (strcmp(val, "light") == 0) g_theme_pref = 1;
@@ -4189,11 +4419,34 @@ static void save_theme_pref(void) {
     }
 }
 
-/* ログイン画面。成功したら g_host/g_user/g_token を設定して true */
+/* 項目ラベルはモードで変わる (描画は lg_labels を見る) */
+static const char *lg_labels[3];
+static void lg_refresh_labels(void) {
+    if (lg_mode == 1) {
+        lg_labels[0] = "接続先ホスト"; lg_labels[1] = "トークン"; lg_labels[2] = "ポート";
+    } else {
+        lg_labels[0] = "ユーザー名"; lg_labels[1] = "パスワード"; lg_labels[2] = "接続先ホスト";
+    }
+}
+
+/* 接続モードの切替 (ピルのクリック / Ctrl+M)。項目の意味が変わるので
+   フォーカスは先頭へ戻し、エラー表示は消す */
+static void lg_set_mode(int m) {
+    if (lg_mode == m) return;
+    lg_mode = m;
+    lg_refresh_labels();
+    lg_error[0] = 0;
+    lg_set_focus(0);
+}
+
+/* ログイン画面。成功したら接続先グローバル (中継: g_host/g_user/g_token、
+   直接: g_direct_* と g_direct) を設定して true */
 static bool gui_login_screen(SDL_Window *win) {
-    static const char *labels[3] = {"ユーザー名", "パスワード", "接続先ホスト"};
     load_config();
-    lg_set_focus(lg_user[0] ? 1 : 0); /* ユーザー名が入っていればパスワードから */
+    /* ラベルは ini 読み込み後のモードで決める (mode=direct の場合がある) */
+    lg_refresh_labels();
+    /* 入力済みの項目があれば次の項目から始める */
+    lg_set_focus(lg_mode == 1 ? (lg_dhost[0] ? 1 : 0) : (lg_user[0] ? 1 : 0));
     SDL_StartTextInput();
     bool done = false, ok = false, attempt = false;
     while (!done) {
@@ -4210,10 +4463,12 @@ static bool gui_login_screen(SDL_Window *win) {
                 bool shift = (mod & KMOD_SHIFT) != 0;
                 char *s = lg_field(lg_focus);
                 if (k == SDLK_TAB) {
-                    /* 見えている項目だけを巡回する */
+                    /* 見えている項目だけを巡回する (直接モードは全部表示) */
                     int nf = lg_focus;
-                    do { nf = (nf + 1) % 3; } while (nf == 2 && !lg_adv);
+                    do { nf = (nf + 1) % 3; } while (nf == 2 && lg_mode == 0 && !lg_adv);
                     lg_set_focus(nf);
+                } else if (ctrl && k == SDLK_m) {
+                    lg_set_mode(lg_mode ^ 1); /* 接続モードの切替 */
                 } else if (ctrl && (k == SDLK_a)) {
                     lg_anchor = 0;
                     lg_caret = (int)strlen(s);
@@ -4279,14 +4534,17 @@ static bool gui_login_screen(SDL_Window *win) {
                 } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) attempt = true;
             } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
                 int mx = e.button.x, my = e.button.y;
+                for (int i = 0; i < 2; i++) {
+                    if (in_rect(mx, my, lg_mode_rects[i])) lg_set_mode(i);
+                }
                 for (int i = 0; i < 3; i++) {
-                    if (i == 2 && !lg_adv) continue;
+                    if (i == 2 && lg_mode == 0 && !lg_adv) continue;
                     if (in_rect(mx, my, lg_rects[i])) {
                         if (lg_focus != i) lg_set_focus(i);
                         lg_caret = lg_anchor = lg_pos_from_x(i, lg_rects[i], mx);
                     }
                 }
-                if (in_rect(mx, my, lg_adv_rect)) {
+                if (lg_mode == 0 && in_rect(mx, my, lg_adv_rect)) {
                     lg_adv = !lg_adv;
                     if (!lg_adv && lg_focus == 2) lg_set_focus(1);
                 }
@@ -4300,8 +4558,8 @@ static bool gui_login_screen(SDL_Window *win) {
         frame_begin(W, H);
         SDL_SetRenderDrawColor(renderer, P.bg.r, P.bg.g, P.bg.b, 255);
         SDL_RenderClear(renderer);
-        int card_h = 100 + 76 * 2 + 34 + (lg_adv ? 76 : 0) + 14 + 42
-                     + (lg_error[0] ? 28 : 0) + 34;
+        int card_h = 136 + 76 * 2 + (lg_mode == 1 ? 76 : 34 + (lg_adv ? 76 : 0))
+                     + 14 + 42 + (lg_error[0] ? 28 : 0) + 34;
         SDL_Rect card = {(W - 400) / 2, (H - card_h) / 2, 400, card_h};
         if (card.x < 8) card.x = 8;
         if (card.y < 8) card.y = 8;
@@ -4310,12 +4568,33 @@ static bool gui_login_screen(SDL_Window *win) {
         int cx = card.x + 28, cw = card.w - 56;
         draw_text(cx, card.y + 24, "android-remote", font20, COL_TEXT, 0);
         draw_text(card.x + card.w - 28, card.y + 30, "v" APP_VERSION, font12, COL_FAINT, 2);
-        draw_text(cx, card.y + 56, "接続先にログインしてください", font13, COL_SUB, 0);
+        draw_text(cx, card.y + 56,
+                  lg_mode == 1 ? "ブリッジへ直接接続します (LAN 内)"
+                               : "接続先にログインしてください",
+                  font13, COL_SUB, 0);
+
+        /* 接続モード切替ピル (中継サーバー経由 / 直接接続) */
+        {
+            const char *mlabels[2] = {"中継サーバー経由", "直接接続"};
+            int mw = (cw - 8) / 2;
+            for (int i = 0; i < 2; i++) {
+                SDL_Rect pr = {cx + i * (mw + 8), card.y + 82, mw, 30};
+                lg_mode_rects[i] = pr;
+                if (i == lg_mode) {
+                    fill_pc(pr, 8, P.accent);
+                } else {
+                    fill_pc(pr, 8, P.surface2);
+                    stroke_pc(pr, 8, P.border_strong);
+                }
+                draw_text_vcenter(pr.x + pr.w / 2, pr.y + pr.h / 2, mlabels[i],
+                                  font13, i == lg_mode ? COL_TEXT : COL_SUB, 1);
+            }
+        }
 
         /* 1項目分 (ラベル+入力欄+選択ハイライト+カーソル) を描く */
-        int fy = card.y + 100;
-        for (int i = 0; i < 2; i++) { /* ユーザー名・パスワード */
-            draw_text(cx, fy, labels[i], font13, COL_SUB, 0);
+        int fy = card.y + 136;
+        for (int i = 0; i < 2; i++) { /* 項目0・1 (モードで意味が変わる) */
+            draw_text(cx, fy, lg_labels[i], font13, COL_SUB, 0);
             SDL_Rect fr = {cx, fy + 20, cw, 38};
             lg_rects[i] = fr;
             fill_pc(fr, 8, P.surface2);
@@ -4341,36 +4620,41 @@ static bool gui_login_screen(SDL_Window *win) {
             fy += 76;
         }
 
-        /* 詳細設定 (折りたたみ) */
-        lg_adv_rect = (SDL_Rect){cx, fy + 2, cw, 26};
-        draw_text_vcenter(cx, lg_adv_rect.y + 13, "詳細設定", font13, COL_SUB, 0);
-        if (icons[IC_CHEVRON]) {
-            SDL_Texture *tex = icons[IC_CHEVRON];
-            SDL_SetTextureColorMod(tex, COL_SUB.r, COL_SUB.g, COL_SUB.b);
-            SDL_Rect dst = {lg_adv_rect.x + cw - 16, lg_adv_rect.y + 5, 16, 16};
-            SDL_RenderCopyEx(renderer, tex, NULL, &dst, lg_adv ? 0 : -90, NULL, SDL_FLIP_NONE);
+        /* 詳細設定 (折りたたみ。中継モードだけ) */
+        if (lg_mode == 0) {
+            lg_adv_rect = (SDL_Rect){cx, fy + 2, cw, 26};
+            draw_text_vcenter(cx, lg_adv_rect.y + 13, "詳細設定", font13, COL_SUB, 0);
+            if (icons[IC_CHEVRON]) {
+                SDL_Texture *tex = icons[IC_CHEVRON];
+                SDL_SetTextureColorMod(tex, COL_SUB.r, COL_SUB.g, COL_SUB.b);
+                SDL_Rect dst = {lg_adv_rect.x + cw - 16, lg_adv_rect.y + 5, 16, 16};
+                SDL_RenderCopyEx(renderer, tex, NULL, &dst, lg_adv ? 0 : -90, NULL, SDL_FLIP_NONE);
+            }
+            fy += 34;
+        } else {
+            lg_adv_rect = (SDL_Rect){0, 0, 0, 0};
         }
-        fy += 34;
 
-        if (lg_adv) { /* 接続先ホスト */
+        if (lg_mode == 1 || lg_adv) { /* 項目2 (直接=ポート / 中継=接続先ホスト) */
             int i = 2;
-            draw_text(cx, fy, labels[i], font13, COL_SUB, 0);
+            const char *fv = lg_field(2);
+            draw_text(cx, fy, lg_labels[i], font13, COL_SUB, 0);
             SDL_Rect fr = {cx, fy + 20, cw, 38};
             lg_rects[i] = fr;
             fill_pc(fr, 8, P.surface2);
             if (i == lg_focus) stroke_pc(fr, 8, P.accent_stroke);
             else stroke_pc(fr, 8, P.border_strong);
             if (i == lg_focus && lg_sel_lo() < lg_sel_hi()) {
-                int x1 = fr.x + 12 + str_w_prefix(lg_host, lg_sel_lo(), font15);
-                int x2 = fr.x + 12 + str_w_prefix(lg_host, lg_sel_hi(), font15);
+                int x1 = fr.x + 12 + str_w_prefix(fv, lg_sel_lo(), font15);
+                int x2 = fr.x + 12 + str_w_prefix(fv, lg_sel_hi(), font15);
                 SDL_Rect sel = {x1, fr.y + 6, x2 - x1, fr.h - 12};
                 SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
                 SDL_SetRenderDrawColor(renderer, P.accent.r, P.accent.g, P.accent.b, 120);
                 SDL_RenderFillRect(renderer, &sel);
             }
-            draw_text_vcenter(fr.x + 12, fr.y + fr.h / 2, lg_host, font15, COL_TEXT, 0);
+            draw_text_vcenter(fr.x + 12, fr.y + fr.h / 2, fv, font15, COL_TEXT, 0);
             if (i == lg_focus && lg_sel_lo() == lg_sel_hi() && (SDL_GetTicks() / 500) % 2 == 0) {
-                int cxp = fr.x + 12 + str_w_prefix(lg_host, lg_caret, font15);
+                int cxp = fr.x + 12 + str_w_prefix(fv, lg_caret, font15);
                 SDL_Rect caret = {cxp + 1, fr.y + 9, 2, fr.h - 18};
                 SDL_SetRenderDrawColor(renderer, P.text.r, P.text.g, P.text.b, 255);
                 SDL_RenderFillRect(renderer, &caret);
@@ -4385,12 +4669,24 @@ static bool gui_login_screen(SDL_Window *win) {
         if (lg_error[0])
             draw_text(card.x + card.w / 2, lg_btn.y + 54, lg_error, font13, COL_RED, 1);
         draw_text(card.x + card.w / 2, card.y + card.h - 24,
-                  "Tab: 移動 / Enter: 接続", font12, COL_FAINT, 1);
+                  "Tab: 移動 / Enter: 接続 / Ctrl+M: モード切替", font12, COL_FAINT, 1);
         frame_present();
 
         if (attempt && !lg_busy) {
             attempt = false;
-            if (!lg_user[0] || !lg_pass[0]) {
+            if (lg_mode == 1) {
+                int p = lg_dport[0] ? atoi(lg_dport) : 5556;
+                if (!lg_dhost[0]) {
+                    snprintf(lg_error, sizeof lg_error, "接続先ホストを入力してください");
+                } else if (!lg_dtoken[0]) {
+                    snprintf(lg_error, sizeof lg_error, "トークンを入力してください");
+                } else if (p <= 0 || p > 65535) {
+                    snprintf(lg_error, sizeof lg_error, "ポート番号が不正です");
+                } else {
+                    lg_busy = true;
+                    continue; /* 「接続中...」を1フレーム描いてから疎通確認 */
+                }
+            } else if (!lg_user[0] || !lg_pass[0]) {
                 snprintf(lg_error, sizeof lg_error, "未入力の項目があります");
             } else if (!lg_host[0]) {
                 lg_adv = true;
@@ -4402,7 +4698,23 @@ static bool gui_login_screen(SDL_Window *win) {
                 continue; /* 「接続中...」を1フレーム描いてから同期ログイン */
             }
         } else if (lg_busy) {
-            if (login(lg_host, g_https_port, lg_user, lg_pass, g_token, sizeof g_token)) {
+            if (lg_mode == 1) {
+                /* 直接モード: bridge へ認証 + LIST が通れば接続成功 */
+                snprintf(g_direct_host, sizeof g_direct_host, "%s", lg_dhost);
+                g_direct_port = lg_dport[0] ? atoi(lg_dport) : 5556;
+                snprintf(g_direct_token, sizeof g_direct_token, "%s", lg_dtoken);
+                if (direct_probe()) {
+                    g_direct = true;
+                    snprintf(g_host, sizeof g_host, "%s", lg_dhost);
+                    snprintf(g_user, sizeof g_user, "direct");
+                    ok = true;
+                    done = true;
+                } else {
+                    snprintf(lg_error, sizeof lg_error,
+                             "直接接続に失敗しました。ホスト・ポート・トークンを確認してください");
+                    lg_busy = false;
+                }
+            } else if (login(lg_host, g_https_port, lg_user, lg_pass, g_token, sizeof g_token)) {
                 snprintf(g_host, sizeof g_host, "%s", lg_host);
                 snprintf(g_user, sizeof g_user, "%s", lg_user);
                 ok = true;
@@ -4492,25 +4804,52 @@ int main(int argc, char **argv) {
 #ifdef SDL_MAIN_HANDLED
     SDL_SetMainReady(); /* Windows クロスビルド用 (main を自前で持つ構成) */
 #endif
-    bool gui_mode = (argc < 4); /* 引数なし = GUIログインから */
-    const char *pass = NULL;
-    if (!gui_mode) {
-        snprintf(g_host, sizeof g_host, "%s", argv[1]);
-        snprintf(g_user, sizeof g_user, "%s", argv[2]);
-        pass = argv[3];
+    /* 直接接続モードの CLI 指定 (--direct <host[:port]> [--token <token>]) を
+       先に拾う。通常の <host> <user> <pass> 形式とは排他 */
+    const char *direct_arg = NULL, *token_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--direct") == 0 && i + 1 < argc) direct_arg = argv[i + 1];
+        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token_arg = argv[i + 1];
     }
+    bool gui_mode = (argc < 4) && !direct_arg; /* 引数なし = GUIログインから */
+    const char *pass = NULL;
     const char *device = NULL;
     bool want_list = false;
     const char *cmd = NULL, *cmd_a1 = NULL, *cmd_a2 = NULL;
-    for (int i = 4; i < argc; i++) {
-        if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = argv[++i];
-        else if (strcmp(argv[i], "--list") == 0) want_list = true;
-        else if (strcmp(argv[i], "--force") == 0) g_force = true;
-        else if (strcmp(argv[i], "--who") == 0 || strcmp(argv[i], "--users") == 0) cmd = argv[i];
-        else if ((strcmp(argv[i], "--deluser") == 0 || strcmp(argv[i], "--kick") == 0) && i + 1 < argc) {
-            cmd = argv[i]; cmd_a1 = argv[++i];
-        } else if ((strcmp(argv[i], "--adduser") == 0 || strcmp(argv[i], "--transfer") == 0) && i + 2 < argc) {
-            cmd = argv[i]; cmd_a1 = argv[++i]; cmd_a2 = argv[++i];
+    if (direct_arg) {
+        /* host[:port] を分解 (ポート省略時は 5556) */
+        snprintf(g_direct_host, sizeof g_direct_host, "%s", direct_arg);
+        char *colon = strrchr(g_direct_host, ':');
+        if (colon && colon[1]) {
+            int p = atoi(colon + 1);
+            if (p > 0 && p <= 65535) { g_direct_port = p; *colon = 0; }
+        }
+        if (token_arg)
+            snprintf(g_direct_token, sizeof g_direct_token, "%s", token_arg);
+        else if (getenv("AR_DIRECT_TOKEN"))
+            snprintf(g_direct_token, sizeof g_direct_token, "%s", getenv("AR_DIRECT_TOKEN"));
+        snprintf(g_host, sizeof g_host, "%s", g_direct_host);
+        snprintf(g_user, sizeof g_user, "direct");
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = argv[++i];
+            else if (strcmp(argv[i], "--list") == 0) want_list = true;
+            else if (strcmp(argv[i], "--force") == 0) g_force = true;
+            /* 管理コマンド (--users 等) は直接モードでは受け付けない */
+        }
+    } else if (!gui_mode) {
+        snprintf(g_host, sizeof g_host, "%s", argv[1]);
+        snprintf(g_user, sizeof g_user, "%s", argv[2]);
+        pass = argv[3];
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = argv[++i];
+            else if (strcmp(argv[i], "--list") == 0) want_list = true;
+            else if (strcmp(argv[i], "--force") == 0) g_force = true;
+            else if (strcmp(argv[i], "--who") == 0 || strcmp(argv[i], "--users") == 0) cmd = argv[i];
+            else if ((strcmp(argv[i], "--deluser") == 0 || strcmp(argv[i], "--kick") == 0) && i + 1 < argc) {
+                cmd = argv[i]; cmd_a1 = argv[++i];
+            } else if ((strcmp(argv[i], "--adduser") == 0 || strcmp(argv[i], "--transfer") == 0) && i + 2 < argc) {
+                cmd = argv[i]; cmd_a1 = argv[++i]; cmd_a2 = argv[++i];
+            }
         }
     }
     g_https_port = getenv("AR_HTTPS_PORT") ? atoi(getenv("AR_HTTPS_PORT")) : 8444;
@@ -4538,9 +4877,17 @@ int main(int argc, char **argv) {
         g_win = win;
         upd_start_check(); /* 起動時の自動アップデート確認 (通知のみ) */
         if (!gui_login_screen(win)) return 0; /* 閉じられた */
-        fprintf(stderr, "ログインOK\n");
+        fprintf(stderr, "%s\n", g_direct ? "直接接続OK" : "ログインOK");
         SDL_SetWindowSize(win, 1180, 780);
         SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    } else if (direct_arg) {
+        /* 直接モード: ログインの代わりに bridge への疎通確認 */
+        g_direct = true;
+        if (!direct_probe()) {
+            fprintf(stderr, "直接接続に失敗 (接続先・ポート・トークンを確認してください)\n");
+            return 1;
+        }
+        fprintf(stderr, "直接接続OK (bridge %s:%d)\n", g_direct_host, g_direct_port);
     } else {
         if (!login(g_host, g_https_port, g_user, pass, g_token, sizeof g_token)) {
             fprintf(stderr, "ログイン失敗 (接続先・ユーザー名・パスワードを確認してください)\n");

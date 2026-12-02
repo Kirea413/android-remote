@@ -19,6 +19,19 @@ scrcpy-server へつなぐ。USB で複数台つないでおけば台ごとに
                                 回転の実行は家の PC のローカル adb で行う
                                 (クライアント PC 側の adb は使わない)。
 
+直接接続モード (relay を介さない LAN 内直接接続):
+  環境変数 BRIDGE_DIRECT_PORT を設定したときだけ、もう1つのリスナーを
+  開く (既定は OFF)。このリスナーへの接続は、最初に
+    AUTH <token>\n            -> "OK\n" を返し、以降は通常の先頭行
+                                 プロトコル (LIST / DEVICE / SNAP /
+                                 ROTATE / ADB) として扱う。
+                                 トークンが違う場合は "ERR auth\n" を
+                                 返して切断する。
+  を要求する。トークンは BRIDGE_DIRECT_TOKEN で指定する共有の合言葉で、
+  relay のアカウント認証の代わりになる。通信自体は平文 (暗号化は
+  WireGuard 経由の通常経路が担う) なので、信頼できる LAN の中だけで
+  使うこと。トークンは推測されにくい長いランダム文字列にすること。
+
 セッション (DEVICE の接続一式) が終わったら、その端末の
 accelerometer_rotation を 1 (自動回転) に戻す。クライアントが
 落ちてもブリッジ側で必ず復元される。切断直後の再接続で誤って
@@ -68,6 +81,7 @@ PC→端末 クリップボードのマルチユーザー補完:
   等価。書き込みは SDK 35 以上でのみ行い、失敗は静かに無視する。
 """
 
+import hmac
 import json
 import os
 import select
@@ -89,6 +103,23 @@ LISTEN_HOST = os.environ.get("BRIDGE_LISTEN_HOST", "10.10.0.2")
 LISTEN_PORT = int(os.environ.get("BRIDGE_LISTEN_PORT", "5555"))
 BASE_FORWARD_PORT = 27183   # 台ごとに +1 していく
 RESTORE_DELAY = 3.0         # セッション終了後、回転復元までの猶予 (秒)
+
+# 直接接続モード (relay を介さない LAN 内直接接続)。既定は OFF で、
+# BRIDGE_DIRECT_PORT と BRIDGE_DIRECT_TOKEN の両方を設定したときだけ
+# 有効になる。ポートだけ設定してトークンが空の場合は有効化しない
+# (素通しになる構成を誤って公開しないため)。
+DIRECT_HOST = os.environ.get("BRIDGE_DIRECT_HOST", "0.0.0.0")
+_direct_port = os.environ.get("BRIDGE_DIRECT_PORT", "").strip()
+DIRECT_PORT = int(_direct_port) if _direct_port else None
+DIRECT_TOKEN = os.environ.get("BRIDGE_DIRECT_TOKEN", "")
+DIRECT_ENABLED = DIRECT_PORT is not None and DIRECT_TOKEN != ""
+
+
+def _direct_auth_ok(line: str) -> bool:
+    """直接接続の認証行 "AUTH <token>" を検証する (定数時間比較)。"""
+    if not line.startswith("AUTH "):
+        return False
+    return hmac.compare_digest(line[5:], DIRECT_TOKEN)
 
 
 def adb(*args, **kw):
@@ -1325,11 +1356,27 @@ def splice(client: socket.socket, upstream: socket.socket, reader, on_done=None,
         on_done()
 
 
-def handle_connection(client: socket.socket, addr):
-    """先頭行を読んで LIST / DEVICE を振り分ける。"""
+def handle_connection(client: socket.socket, addr, direct: bool = False):
+    """先頭行を読んで LIST / DEVICE を振り分ける。
+    direct=True の接続 (直接接続モード) は、最初に "AUTH <token>" の
+    認証行を要求する。認証が済めば通常と同じ先頭行プロトコルになる。"""
     try:
         client.settimeout(10)
         reader = client.makefile("rb")
+        if direct:
+            auth = reader.readline(1024).decode("utf-8", "replace").strip()
+            if not _direct_auth_ok(auth):
+                # 総当たりを遅くするため少し待ってから切る
+                print(f"bridge: 直接接続の認証失敗 {addr}", flush=True)
+                try:
+                    client.sendall(b"ERR auth\n")
+                except OSError:
+                    pass
+                time.sleep(0.5)
+                client.close()
+                return
+            client.sendall(b"OK\n")
+            print(f"bridge: 直接接続の認証OK {addr}", flush=True)
         line = reader.readline(1024).decode("utf-8", "replace").strip()
         client.settimeout(None)
     except OSError:
@@ -1439,7 +1486,39 @@ def handle_connection(client: socket.socket, addr):
     client.close()
 
 
+def _accept_loop(ls, direct: bool):
+    while True:
+        client, addr = ls.accept()
+        threading.Thread(target=handle_connection, args=(client, addr, direct), daemon=True).start()
+
+
+def _direct_listener_thread():
+    """直接接続モードのリスナー。WireGuard 側の待ち受けとは独立に動かす
+    (直接モードだけ使う構成では WG アドレスが無く、通常リスナーの
+    bind リトライが終わらないため、こちらが巻き込まれないようにする)。"""
+    while True:
+        dls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            dls.bind((DIRECT_HOST, DIRECT_PORT))
+            break
+        except OSError as e:
+            print(f"bridge: 直接接続モードの bind 失敗 ({e})、5秒後に再試行", flush=True)
+            dls.close()
+            time.sleep(5)
+    dls.listen(16)
+    print(f"bridge: 直接接続モード {DIRECT_HOST}:{DIRECT_PORT} で待受中"
+          " (トークン認証)", flush=True)
+    _accept_loop(dls, True)
+
+
 def main():
+    threading.Thread(target=presence_watchdog, daemon=True).start()
+    if DIRECT_PORT is not None and not DIRECT_TOKEN:
+        print("bridge: BRIDGE_DIRECT_PORT が設定されていますが BRIDGE_DIRECT_TOKEN が"
+              "空のため、直接接続モードは無効です", flush=True)
+    if DIRECT_ENABLED:
+        threading.Thread(target=_direct_listener_thread, daemon=True).start()
     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     # 再起動直後は WireGuard のアドレスがまだ無いことがあるので、
@@ -1453,7 +1532,6 @@ def main():
             time.sleep(5)
     ls.listen(16)
     print(f"bridge: {LISTEN_HOST}:{LISTEN_PORT} で待受中 (複数台対応)", flush=True)
-    threading.Thread(target=presence_watchdog, daemon=True).start()
     while True:
         client, addr = ls.accept()
         threading.Thread(target=handle_connection, args=(client, addr), daemon=True).start()
