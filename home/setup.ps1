@@ -13,7 +13,8 @@
 #
 # 値は環境変数でも渡せる: BRIDGE_MODE / BRIDGE_LISTEN_HOST /
 # BRIDGE_LISTEN_PORT / BRIDGE_DIRECT_HOST / BRIDGE_DIRECT_PORT /
-# BRIDGE_DIRECT_TOKEN
+# BRIDGE_DIRECT_TOKEN / BRIDGE_WEB_PORT (Web ゲートウェイ、既定 8088、
+# 0 で無効。認証は BRIDGE_DIRECT_TOKEN と共通)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $repoDir = Split-Path $PSScriptRoot -Parent
@@ -88,6 +89,13 @@ if ($mode -ne "relay") {
   }
 }
 
+# Web ゲートウェイ (ブラウザから bridge へ直接)。トークンは直接モードと共通
+$webPort = ""
+if ($mode -ne "relay") {
+  $webPort = Ask "BRIDGE_WEB_PORT" "Web ゲートウェイのポート (ブラウザから直接つなぐ用。0 で無効)" "8088"
+  if ($webPort -eq "0") { $webPort = "" }
+}
+
 # --- 3. 起動スクリプト ---
 $run = Join-Path $PSScriptRoot "run-bridge.ps1"
 $lines = @(
@@ -98,6 +106,7 @@ if ($mode -ne "relay") {
   $lines += "`$env:BRIDGE_DIRECT_HOST = `"$directHost`""
   $lines += "`$env:BRIDGE_DIRECT_PORT = `"$directPort`""
   $lines += "`$env:BRIDGE_DIRECT_TOKEN = `"$directToken`""
+  if ($webPort) { $lines += "`$env:BRIDGE_WEB_PORT = `"$webPort`"" }
 }
 $lines += "& `"$py`" `"$bridgePy`""
 $lines | Set-Content -Encoding UTF8 $run
@@ -136,4 +145,49 @@ if ($mode -ne "relay") {
   Write-Host "  direct_token=$directToken"
   Write-Host "または起動時に: remote-client --direct $lanIp`:$directPort --token <トークン>"
   Write-Host "注意: 直接モードの通信は平文です。信頼できる LAN の中だけで使ってください。"
+  if ($webPort) {
+    Write-Host ""
+    Write-Host "Web ブラウザから直接: この PC と同じ LAN のブラウザで"
+    Write-Host "  http://$lanIp`:$webPort/"
+    Write-Host "を開くと Web クライアントが表示されます。「bridge 直接」モードで、"
+    Write-Host "アドレスは空欄のまま、トークンに上記の直接モード用トークンを"
+    Write-Host "入れてください (Web ゲートウェイの認証はトークン共通です)。"
+    Write-Host "公開 Web クライアント (https://kirea413.github.io/android-remote/) からは、"
+    Write-Host "LAN の平文には直接つなげません。外から使う場合は下のトンネル公開を"
+    Write-Host "使うか、relay 経由にしてください。"
+  }
+}
+
+# --- 5. トンネルで公開 (任意) ---
+if ($webPort) {
+  Write-Host ""
+  Write-Host "== トンネル公開 (任意) =="
+  Write-Host "cloudflared のクイックトンネルを使うと、Web ゲートウェイを"
+  Write-Host "https の一時 URL で公開できます。公開 Web クライアントの"
+  Write-Host "「bridge 直接」モードにその URL とトークンを入れれば、外の"
+  Write-Host "ネットワークからもブラウザだけで使えます。"
+  Write-Host "・ポート開放は不要です (外向きの接続だけを使います)"
+  Write-Host "・トンネル URL は実質公開されます。防御はトークンだけなので、"
+  Write-Host "  URL とトークンは秘密として扱い、使い終わったらトンネルを"
+  Write-Host "  閉じてください (URL は起動のたびに変わります)"
+  $tunnelNow = Read-Host "今すぐトンネルを起動しますか? (y/N) [N]"
+  if ($tunnelNow -eq "y") {
+    if (Get-Command cloudflared -ErrorAction SilentlyContinue) {
+      Write-Host "-- cloudflared を起動します。表示される https://....trycloudflare.com の"
+      Write-Host "   URL を、公開 Web クライアント (https://kirea413.github.io/android-remote/)"
+      Write-Host "   の「bridge 直接」モードのアドレスに入れてください。"
+      Write-Host "   トンネルを止めるには Ctrl+C を押してください。"
+      & cloudflared tunnel --url "http://localhost:$webPort"
+    } else {
+      Write-Host "cloudflared が見つかりません。先に入れてください:"
+      Write-Host "  winget install Cloudflare.cloudflared"
+      Write-Host "  または https://github.com/cloudflare/cloudflared/releases から取得"
+      Write-Host "入れたあとは次のコマンドで公開できます:"
+      Write-Host "  cloudflared tunnel --url http://localhost:$webPort"
+    }
+  } else {
+    Write-Host "あとから公開するときのコマンド:"
+    Write-Host "  cloudflared tunnel --url http://localhost:$webPort"
+    Write-Host "  (cloudflared が無い場合は https://github.com/cloudflare/cloudflared/releases から取得)"
+  }
 }

@@ -21,6 +21,8 @@
 #   BRIDGE_DIRECT_HOST 直接モードの待ち受け (既定 0.0.0.0 = LAN 全体)
 #   BRIDGE_DIRECT_PORT (既定 5556)
 #   BRIDGE_DIRECT_TOKEN 直接モードのトークン (未指定なら生成して表示)
+#   BRIDGE_WEB_PORT    Web ゲートウェイ (ブラウザから直接) のポート
+#                      (既定 8088、0 で無効。認証は BRIDGE_DIRECT_TOKEN と共通)
 set -euo pipefail
 cd "$(dirname "$0")"
 REPO_DIR="$(cd .. && pwd)"
@@ -99,6 +101,22 @@ if [ "$MODE" != "relay" ]; then
   DIRECT_ENV="BRIDGE_DIRECT_HOST=$BRIDGE_DIRECT_HOST BRIDGE_DIRECT_PORT=$BRIDGE_DIRECT_PORT BRIDGE_DIRECT_TOKEN=$BRIDGE_DIRECT_TOKEN"
 fi
 
+# Web ゲートウェイ (ブラウザから bridge へ直接)。直接モードのトークンを
+# 共通で使うため、直接モード (direct / both) のときだけ有効化できる。
+WEB_ENV=""
+BRIDGE_WEB_PORT="${BRIDGE_WEB_PORT:-}"
+if [ "$MODE" != "relay" ]; then
+  if [ -z "$BRIDGE_WEB_PORT" ]; then
+    ask BRIDGE_WEB_PORT "Web ゲートウェイのポート (ブラウザから直接つなぐ用。0 で無効)" "8088"
+  fi
+  if [ "$BRIDGE_WEB_PORT" != "0" ]; then
+    WEB_ENV="BRIDGE_WEB_PORT=$BRIDGE_WEB_PORT"
+    DIRECT_ENV="$DIRECT_ENV BRIDGE_WEB_PORT=$BRIDGE_WEB_PORT"
+  else
+    BRIDGE_WEB_PORT=""
+  fi
+fi
+
 # --- 3. 常駐化 ---
 # BRIDGE_LISTEN_HOST は bridge.service テンプレート側に既にあるので、
 # ここではポートと直接モード分だけを差し込む (二重定義を避ける)
@@ -108,6 +126,10 @@ if [ "$MODE" != "relay" ]; then
 Environment=BRIDGE_DIRECT_HOST=$BRIDGE_DIRECT_HOST
 Environment=BRIDGE_DIRECT_PORT=$BRIDGE_DIRECT_PORT
 Environment=BRIDGE_DIRECT_TOKEN=$BRIDGE_DIRECT_TOKEN"
+  if [ -n "$WEB_ENV" ]; then
+    ENV_LINES="$ENV_LINES
+Environment=BRIDGE_WEB_PORT=$BRIDGE_WEB_PORT"
+  fi
 fi
 
 if [ "$OS" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
@@ -145,6 +167,10 @@ elif [ "$OS" = "Darwin" ]; then
     <key>BRIDGE_DIRECT_HOST</key><string>$BRIDGE_DIRECT_HOST</string>
     <key>BRIDGE_DIRECT_PORT</key><string>$BRIDGE_DIRECT_PORT</string>
     <key>BRIDGE_DIRECT_TOKEN</key><string>$BRIDGE_DIRECT_TOKEN</string>"
+    if [ -n "$WEB_ENV" ]; then
+      ENVD="$ENVD
+    <key>BRIDGE_WEB_PORT</key><string>$BRIDGE_WEB_PORT</string>"
+    fi
   fi
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -198,4 +224,57 @@ if [ "$MODE" != "relay" ]; then
 または起動時に: remote-client --direct $LAN_IP:$BRIDGE_DIRECT_PORT --token <トークン>
 注意: 直接モードの通信は平文です。信頼できる LAN の中だけで使ってください。
 EOF
+  if [ -n "$WEB_ENV" ]; then
+    cat <<EOF
+
+Web ブラウザから直接: この PC と同じ LAN のブラウザで
+  http://$LAN_IP:$BRIDGE_WEB_PORT/
+を開くと Web クライアントが表示されます。「bridge 直接」モードで、
+アドレスは空欄のまま、トークンに上記の直接モード用トークンを
+入れてください (Web ゲートウェイの認証はトークン共通です)。
+公開 Web クライアント (https://kirea413.github.io/android-remote/) からは、
+LAN の平文には直接つなげません。外から使う場合は下のトンネル公開を
+使うか、relay 経由にしてください。
+EOF
+  fi
+fi
+
+# --- 5. トンネルで公開 (任意) ---
+if [ -n "$WEB_ENV" ]; then
+  echo
+  echo "== トンネル公開 (任意) =="
+  echo "cloudflared のクイックトンネルを使うと、Web ゲートウェイを"
+  echo "https の一時 URL で公開できます。公開 Web クライアントの"
+  echo "「bridge 直接」モードにその URL とトークンを入れれば、外の"
+  echo "ネットワークからもブラウザだけで使えます。"
+  echo "・ポート開放は不要です (外向きの接続だけを使います)"
+  echo "・トンネル URL は実質公開されます。防御はトークンだけなので、"
+  echo "  URL とトークンは秘密として扱い、使い終わったらトンネルを"
+  echo "  閉じてください (URL は起動のたびに変わります)"
+  TUNNEL_NOW=""
+  if [ -t 0 ]; then
+    read -r -p "今すぐトンネルを起動しますか? [y/N]: " TUNNEL_NOW || TUNNEL_NOW=""
+  fi
+  case "$TUNNEL_NOW" in
+    y|Y)
+      if command -v cloudflared >/dev/null 2>&1; then
+        echo "-- cloudflared を起動します。表示される https://....trycloudflare.com の"
+        echo "   URL を、公開 Web クライアント (https://kirea413.github.io/android-remote/)"
+        echo "   の「bridge 直接」モードのアドレスに入れてください。"
+        echo "   トンネルを止めるには Ctrl+C を押してください。"
+        cloudflared tunnel --url "http://localhost:$BRIDGE_WEB_PORT" || true
+      else
+        echo "cloudflared が見つかりません。先に入れてください:"
+        echo "  macOS: brew install cloudflared"
+        echo "  Linux: https://github.com/cloudflare/cloudflared/releases から取得"
+        echo "入れたあとは次のコマンドで公開できます:"
+        echo "  cloudflared tunnel --url http://localhost:$BRIDGE_WEB_PORT"
+      fi
+      ;;
+    *)
+      echo "あとから公開するときのコマンド:"
+      echo "  cloudflared tunnel --url http://localhost:$BRIDGE_WEB_PORT"
+      echo "  (cloudflared が無い場合は https://github.com/cloudflare/cloudflared/releases から取得)"
+      ;;
+  esac
 fi

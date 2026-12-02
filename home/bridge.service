@@ -14,6 +14,10 @@ Environment=BRIDGE_LISTEN_HOST=@HOME_WG_ADDR@
 # ランダム文字列にし、クライアント側の設定と一致させること。
 #Environment=BRIDGE_DIRECT_PORT=5556
 #Environment=BRIDGE_DIRECT_TOKEN=<ランダムなトークン>
+# Web ゲートウェイ (ブラウザから直接つなぐ) を使う場合は、次の行も
+# 有効にする。認証は BRIDGE_DIRECT_TOKEN と共通で、BRIDGE_WEB_PORT と
+# BRIDGE_DIRECT_TOKEN の両方が設定されたときだけ開く。
+#Environment=BRIDGE_WEB_PORT=8088
 ExecStart=/usr/bin/python3 @REPO_DIR@/home/bridge.py
 Restart=always
 RestartSec=2
