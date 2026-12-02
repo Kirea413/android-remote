@@ -6,6 +6,8 @@ native/remote-client
 # ---- 依存パッケージ ----
 webapp/node_modules/
 webapp/dist/
+# 公開 Web クライアントのビルド成果物 (GitHub Pages へは Actions がデプロイ)
+webclient/dist/
 
 # ---- 実行時データ・秘密情報 ----
 # 中継のユーザーデータ (パスワードハッシュを含む)
