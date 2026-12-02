@@ -43,6 +43,7 @@ jobs:
           msystem: MINGW64
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
             mingw-w64-x86_64-pkg-config
             zip
             unzip
@@ -78,7 +79,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: brew install sdl2 sdl2_ttf sdl2_gfx ffmpeg curl pkg-config
+      - name: 依存パッケージ (build-macos-app.sh が要求するもの)
+        run: brew install sdl2 sdl2_ttf sdl2_gfx ffmpeg curl pkg-config
+      - name: pkg-config の検索パスに Homebrew の prefix を明示する
+        run: |
+          BREW_PREFIX=$(brew --prefix)
+          echo "PKG_CONFIG_PATH=$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - run: sh native/build-macos-app.sh
       - uses: actions/upload-artifact@v4
         with:

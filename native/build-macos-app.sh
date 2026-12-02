@@ -13,8 +13,18 @@ APP=$OUT/RemoteClient.app
 VER=$(sed -n 's/^#define APP_VERSION "\(.*\)"$/\1/p' version.h)
 BUNDLE_ID=app.android-remote.client
 
+# Homebrew の sdl2_gfx bottle には SDL2_gfx.pc が含まれないため、
+# pkg-config で見つからない場合は実ライブラリを直接指定する
+# (ヘッダは include/SDL2 配下にあり、sdl2 の cflags でも辿れる)。
+if pkg-config --exists SDL2_gfx 2>/dev/null; then
+  GFX=$(pkg-config --cflags --libs SDL2_gfx)
+else
+  BREW_PREFIX=$(command -v brew >/dev/null 2>&1 && brew --prefix || echo /opt/homebrew)
+  GFX="-I$BREW_PREFIX/include/SDL2 -L$BREW_PREFIX/lib -lSDL2_gfx"
+fi
+
 clang -O2 -o /tmp/remote-client-bin main.c \
-  $(pkg-config --cflags --libs sdl2 SDL2_ttf SDL2_gfx libavcodec libavutil libcurl) -pthread
+  $(pkg-config --cflags --libs sdl2 SDL2_ttf libavcodec libavutil libcurl) $GFX -pthread
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$REL"
