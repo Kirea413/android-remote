@@ -25,6 +25,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), writeVersionJson()],
   define: {
     __BUILD_ID__: JSON.stringify(buildId),
+    // 公開 Web クライアント (GitHub Pages 等) としてビルドするときは
+    // VITE_STANDALONE=1 を付ける。接続先サーバーをログイン画面で指定する
+    // 動作になる (relay 同梱配信では false で従来どおり same-origin)。
+    __STANDALONE__: JSON.stringify(process.env.VITE_STANDALONE === '1'),
   },
   resolve: {
     alias: {

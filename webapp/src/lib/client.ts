@@ -45,10 +45,169 @@ export interface ClientEvents {
 declare const __BUILD_ID__: string;
 export const BUILD_ID: string = typeof __BUILD_ID__ !== 'undefined' ? __BUILD_ID__ : 'dev';
 
+// 公開 Web クライアント (GitHub Pages 等の独立した静的ページ) として
+// ビルドされたかどうか。true のときは接続先サーバーをログイン画面で
+// 必ず指定する。relay 同梱配信 (false) では従来どおり、このページを
+// 配信しているサーバー自身に接続する (サーバー欄は空欄でよい)。
+declare const __STANDALONE__: boolean;
+export const STANDALONE: boolean = typeof __STANDALONE__ !== 'undefined' ? __STANDALONE__ : false;
+
+// ---------- 接続先サーバー (API ベース URL) ----------
+//
+// relay 同梱配信では API は same-origin (ベース '') だが、公開 Web
+// クライアントでは利用者が入力した relay のオリジン (例:
+// https://203.0.113.10:8444) へ cross-origin で接続する。
+// ベースはログイン時に setServerBase() で確定し、セッションの間
+// sessionStorage に保持する (トークンと同じ寿命)。パスワードは
+// どこにも保存しない。サーバーの入力文字列だけは、次回の下書き用に
+// localStorage へ残す (アドレス自体は秘密ではない)。
+
+let serverBase: string | null = null; // null = 未確定 (sessionStorage から復元する)
+
+export function apiBase(): string {
+  if (serverBase === null) {
+    serverBase = sessionStorage.getItem('ar_server') || '';
+  }
+  return serverBase;
+}
+
+// 利用者が入力したサーバー文字列をベース URL に正規化する。
+// 受け付ける形: "203.0.113.10" / "192.168.1.10:8444" /
+// "relay.example.com" / "https://relay.example.com:8444" /
+// "http://192.168.1.10:8444" (平文は同一 LAN やテスト用)。
+// スキームなしでポートも無い場合は relay の既定ポート 8444 を付ける。
+// 問題があれば日本語の Error を投げる (画面側でそのまま見せる)。
+export function normalizeServer(input: string): string {
+  const raw = input.trim();
+  if (!raw) return '';
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw);
+  const urlText = hasScheme ? raw : `https://${raw}`;
+  let u: URL;
+  try {
+    u = new URL(urlText);
+  } catch {
+    throw new Error('サーバーのアドレスの形式が正しくありません。例: 203.0.113.10 / relay.example.com:8444');
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('サーバーは https:// または http:// で始まるアドレスで指定してください');
+  }
+  if (!u.hostname) {
+    throw new Error('サーバーのアドレスの形式が正しくありません。例: 203.0.113.10 / relay.example.com:8444');
+  }
+  if (!hasScheme && !u.port) u.port = '8444';
+  return `${u.protocol}//${u.host}`;
+}
+
+// ログイン前に接続先を確定する。正規化したベースを返す。
+// 入力文字列は次回の下書き用に localStorage へ保存する。
+export function setServerBase(input: string): string {
+  const base = normalizeServer(input);
+  if (STANDALONE && !base) {
+    throw new Error('接続先サーバーのアドレスを入力してください');
+  }
+  serverBase = base;
+  sessionStorage.setItem('ar_mode', 'relay');
+  if (base) {
+    sessionStorage.setItem('ar_server', base);
+  } else {
+    sessionStorage.removeItem('ar_server');
+  }
+  try {
+    localStorage.setItem('ar_server_last', input.trim());
+    localStorage.setItem('ar_mode_last', 'relay');
+  } catch { /* ignore */ }
+  return base;
+}
+
+// ログイン画面のサーバー欄の下書き (前回入力したアドレス)。
+export function savedServerInput(): string {
+  try {
+    return localStorage.getItem('ar_server_last') || '';
+  } catch {
+    return '';
+  }
+}
+
+// ---------- 直接モード (relay を介さず bridge の Web ゲートウェイへ) ----------
+//
+// bridge の Web ゲートウェイ (BRIDGE_WEB_PORT) は relay と同じ Web API
+// (/me・/devices・/preview・/ws) を提供するが、アカウントの代わりに
+// 共有トークン (BRIDGE_DIRECT_TOKEN) で認証する。ここでは接続先を
+// bridge に向け、トークンをそのままセッショントークンとして使う。
+// 接続先は LAN の http://IP:ポート のほか、cloudflared 等のトンネルで
+// https 化した公開 URL (https://xxxx.trycloudflare.com 等) も使える。
+
+export function isDirectMode(): boolean {
+  return sessionStorage.getItem('ar_mode') === 'direct';
+}
+
+// bridge のアドレス入力をベース URL に正規化する。
+// スキーム付き (http:// / https://) はそのまま (トンネル URL 用)。
+// スキームなしは LAN の平文とみなし http:// を付け、ポート省略時は
+// Web ゲートウェイの既定 8088 を付ける。空欄は「このページを配信して
+// いる bridge 自身」(ゲートウェイ配信ページから開いた場合) を指す。
+export function normalizeBridge(input: string): string {
+  const raw = input.trim();
+  if (!raw) return '';
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw);
+  const urlText = hasScheme ? raw : `http://${raw}`;
+  let u: URL;
+  try {
+    u = new URL(urlText);
+  } catch {
+    throw new Error('bridge のアドレスの形式が正しくありません。例: 192.168.1.10:8088 / https://xxxx.trycloudflare.com');
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('bridge は https:// または http:// で始まるアドレスで指定してください');
+  }
+  if (!u.hostname) {
+    throw new Error('bridge のアドレスの形式が正しくありません。例: 192.168.1.10:8088 / https://xxxx.trycloudflare.com');
+  }
+  if (!hasScheme && !u.port) u.port = '8088';
+  return `${u.protocol}//${u.host}`;
+}
+
+// 直接モードの接続先を確定する。
+export function setDirectBase(input: string): string {
+  const base = normalizeBridge(input);
+  serverBase = base;
+  sessionStorage.setItem('ar_mode', 'direct');
+  if (base) {
+    sessionStorage.setItem('ar_server', base);
+  } else {
+    sessionStorage.removeItem('ar_server');
+  }
+  try {
+    localStorage.setItem('ar_bridge_last', input.trim());
+    localStorage.setItem('ar_mode_last', 'direct');
+  } catch { /* ignore */ }
+  return base;
+}
+
+// ログイン画面の bridge 欄の下書き (前回入力したアドレス)。
+export function savedBridgeInput(): string {
+  try {
+    return localStorage.getItem('ar_bridge_last') || '';
+  } catch {
+    return '';
+  }
+}
+
+// 前回どちらのモードでログインしたか (フォームの初期値用)。
+export function savedMode(): 'relay' | 'direct' {
+  try {
+    return localStorage.getItem('ar_mode_last') === 'direct' ? 'direct' : 'relay';
+  } catch {
+    return 'relay';
+  }
+}
+
 // サーバーが配信している現在のビルドIDを取る。取れなければ null。
+// 照合対象は「このページ自身」の配信物なので、接続先ではなく
+// ページのオリジン (BASE_URL 配下) から取る。
 export async function fetchServerBuildId(): Promise<string | null> {
   try {
-    const res = await fetch('/version.json', { cache: 'no-store' });
+    const res = await fetch(`${import.meta.env.BASE_URL}version.json`, { cache: 'no-store' });
     if (!res.ok) return null;
     const data = (await res.json()) as { buildId?: string };
     return typeof data.buildId === 'string' ? data.buildId : null;
@@ -80,12 +239,19 @@ function noteHttpStatus(status: number) {
 export type Role = 'admin' | 'user' | 'viewer';
 
 export async function login(username: string, password: string): Promise<string> {
-  const res = await fetch('/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  if (!res.ok) throw new Error('ログイン失敗');
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase()}/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+  } catch {
+    // ネットワーク到達不可・証明書エラー・mixed content 等はここに来る。
+    // 画面側で原因別の案内を出すため、status 0 の ApiError として投げる。
+    throw new ApiError(0, 'サーバーに接続できませんでした');
+  }
+  if (!res.ok) throw new ApiError(res.status, 'ログイン失敗');
   const data = (await res.json()) as { token: string; user?: string; admin?: boolean; role?: Role; devices?: Record<string, string> };
   sessionStorage.setItem('ar_token', data.token);
   sessionStorage.setItem('ar_user', data.user || username);
@@ -137,7 +303,7 @@ export interface LockInfo {
 }
 
 async function api<T>(token: string, path: string, method = 'GET', body?: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(`${apiBase()}${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -203,6 +369,26 @@ export function transferSession(token: string, device: string, to: string): Prom
   return api(token, '/admin/transfer', 'POST', { device, to });
 }
 
+// 直接モードのログイン: トークンをセッショントークンとして仮置きし、
+// ゲートウェイの /me で検証する。成功すれば許可情報 (全端末 operator)
+// が sessionStorage に入り、以降の API / WS は relay 経由と同じ経路で
+// 動く。失敗したら仮置きしたトークンは消す。
+export async function loginDirect(token: string): Promise<MeResponse> {
+  if (!token) throw new Error('トークンを入力してください');
+  sessionStorage.setItem('ar_token', token);
+  try {
+    const me = await fetchMe(token);
+    sessionStorage.setItem('ar_user', me.user || 'direct');
+    sessionStorage.setItem('ar_admin', me.admin ? '1' : '0');
+    return me;
+  } catch (e) {
+    sessionStorage.removeItem('ar_token');
+    if (e instanceof ApiError) throw e;
+    // fetch のネットワーク例外は status 0 にそろえる (画面側の案内分岐用)
+    throw new ApiError(0, 'bridge に接続できませんでした');
+  }
+}
+
 export function savedToken(): string {
   return sessionStorage.getItem('ar_token') || '';
 }
@@ -217,7 +403,7 @@ export interface DeviceInfo {
 
 // 家の PC につながっている Android 端末の一覧を中継サーバー経由で取る
 export async function fetchDevices(token: string): Promise<DeviceInfo[]> {
-  const res = await fetch('/devices', {
+  const res = await fetch(`${apiBase()}/devices`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -237,11 +423,14 @@ export function clearSavedLogin() {
   sessionStorage.removeItem('ar_admin');
   sessionStorage.removeItem('ar_role');
   sessionStorage.removeItem('ar_perms');
+  sessionStorage.removeItem('ar_server');
+  sessionStorage.removeItem('ar_mode');
+  serverBase = '';
 }
 
 // 端末画面のプレビュー画像 (PNG) を取る。利用中の端末は利用者本人と管理者以外 403。
 export async function fetchPreview(token: string, serial: string): Promise<Blob> {
-  const res = await fetch(`/preview?device=${encodeURIComponent(serial)}`, {
+  const res = await fetch(`${apiBase()}/preview?device=${encodeURIComponent(serial)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -345,8 +534,17 @@ export class RemoteClient {
   // ---------- 接続 ----------
   private openWS(role: 'video' | 'control'): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      // 接続先が指定されていればそのオリジンへ、なければこのページ自身へ。
+      const base = apiBase();
+      let wsURL: string;
+      if (base) {
+        const u = new URL(base);
+        wsURL = `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}/ws`;
+      } else {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsURL = `${proto}//${location.host}/ws`;
+      }
+      const ws = new WebSocket(wsURL);
       ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
         // 中継サーバーへセッションと接続先の端末、役割、画質を伝える

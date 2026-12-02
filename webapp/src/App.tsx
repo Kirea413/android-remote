@@ -59,8 +59,11 @@ import {
 import { Switch } from '@/components/ui/switch'
 import {
   ACT,
+  ApiError,
   BUILD_ID,
   RemoteClient,
+  STANDALONE,
+  apiBase,
   changeMyPassword,
   clearSavedLogin,
   deleteUser,
@@ -70,13 +73,20 @@ import {
   fetchServerBuildId,
   fetchSessionStatus,
   fetchUsers,
+  isDirectMode,
   keycodeFor,
   kickSession,
   login as apiLogin,
+  loginDirect,
+  savedBridgeInput,
+  savedMode,
   savedPerms,
   savedRole,
+  savedServerInput,
   savedToken,
   savedUser,
+  setDirectBase,
+  setServerBase,
   setUnauthorizedHandler,
   transferSession,
   upsertUser,
@@ -112,9 +122,14 @@ export default function App() {
   const [token, setToken] = useState(savedToken())
   const [user, setUser] = useState(savedUser())
   const [role, setRole] = useState<Role>(savedRole())
+  const [server, setServer] = useState(savedServerInput())
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [loginMode, setLoginMode] = useState<'relay' | 'direct'>(savedMode())
+  const [bridge, setBridge] = useState(savedBridgeInput())
+  const [directToken, setDirectToken] = useState('')
   const [loginError, setLoginError] = useState('')
+  const [connHelp, setConnHelp] = useState(false)
   const [loggingIn, setLoggingIn] = useState(false)
   const [view, setView] = useState<View>('devices')
   const [perms, setPerms] = useState<Record<string, string>>(savedPerms)
@@ -367,6 +382,14 @@ export default function App() {
     e.preventDefault()
     setLoginError('')
     setLoginNotice('')
+    setConnHelp(false)
+    // 接続先を先に確定する (形式エラーはここで日本語で出す)
+    try {
+      setServerBase(server)
+    } catch (err) {
+      setLoginError((err as Error).message)
+      return
+    }
     setLoggingIn(true)
     try {
       const t = await apiLogin(username, password)
@@ -374,8 +397,54 @@ export default function App() {
       setUser(savedUser())
       setRole(savedRole())
       clientRef.current = null
-    } catch {
-      setLoginError('ログインに失敗しました。ユーザー名とパスワードを確認してください。')
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 0) {
+        // サーバーまで届いていない (到達不可・証明書・mixed content 等)
+        setLoginError('サーバーに接続できませんでした。')
+        setConnHelp(true)
+      } else if (err instanceof ApiError && err.status === 429) {
+        setLoginError('ログイン試行が多すぎます。しばらく待ってからやり直してください。')
+      } else {
+        setLoginError('ログインに失敗しました。ユーザー名とパスワードを確認してください。')
+      }
+    } finally {
+      setLoggingIn(false)
+    }
+  }
+
+  const handleDirectLogin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setLoginError('')
+    setLoginNotice('')
+    setConnHelp(false)
+    try {
+      setDirectBase(bridge)
+    } catch (err) {
+      setLoginError((err as Error).message)
+      return
+    }
+    setLoggingIn(true)
+    try {
+      const me = await loginDirect(directToken)
+      setToken(savedToken())
+      setUser(me.user || 'direct')
+      setRole(me.role)
+      setPerms(me.devices || {})
+      clientRef.current = null
+    } catch (err) {
+      // セッション切れ共通処理が出した案内は、ここでの理由表示に差し替える
+      setLoginNotice('')
+      if (err instanceof ApiError && err.status === 401) {
+        setLoginError('トークンが違います。')
+      } else if (err instanceof ApiError && err.status === 0) {
+        setLoginError('bridge に接続できませんでした。')
+        setConnHelp(true)
+      } else if (err instanceof Error && err.message === 'トークンを入力してください') {
+        setLoginError(err.message)
+      } else {
+        setLoginError('bridge に接続できませんでした。')
+        setConnHelp(true)
+      }
     } finally {
       setLoggingIn(false)
     }
@@ -412,7 +481,11 @@ export default function App() {
         prev ?? {
           kind: 'error',
           title: '接続できませんでした',
-          detail: 'サーバーへの接続に失敗しました。少し待ってから再接続してください。',
+          detail:
+            'サーバーへの接続に失敗しました。少し待ってから再接続してください。' +
+            (apiBase()
+              ? '接続先が自己署名証明書のサーバーでは、ブラウザが接続を拒否することがあります。その場合はサーバーの URL を一度ブラウザで開いてから再試行してください。'
+              : ''),
           actionLabel: '再接続',
           onAction: () => {
             setBanner(null)
@@ -620,7 +693,11 @@ export default function App() {
             </div>
             <CardTitle className="text-xl">android-remote</CardTitle>
             <CardDescription>
-              家の Android 端末にブラウザから接続します
+              {loginMode === 'direct'
+                ? 'relay を介さず、bridge に直接つなぎます'
+                : STANDALONE
+                  ? '接続先の relay サーバーとアカウントを入力してください'
+                  : '家の Android 端末にブラウザから接続します'}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -629,7 +706,105 @@ export default function App() {
                 {loginNotice}
               </p>
             )}
+            <div className="mb-4 grid grid-cols-2 gap-2" role="tablist" aria-label="接続方法">
+              <Button
+                type="button"
+                variant={loginMode === 'relay' ? 'default' : 'outline'}
+                onClick={() => { setLoginMode('relay'); setLoginError(''); setConnHelp(false) }}
+              >
+                relay 経由
+              </Button>
+              <Button
+                type="button"
+                variant={loginMode === 'direct' ? 'default' : 'outline'}
+                onClick={() => { setLoginMode('direct'); setLoginError(''); setConnHelp(false) }}
+              >
+                bridge 直接
+              </Button>
+            </div>
+            {loginMode === 'direct' ? (
+            <form onSubmit={handleDirectLogin} className="flex flex-col gap-4">
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="bridge">bridge のアドレス</Label>
+                <Input
+                  id="bridge"
+                  value={bridge}
+                  onChange={(e) => setBridge(e.target.value)}
+                  placeholder="例: 192.168.1.10:8088 / https://xxxx.trycloudflare.com"
+                  autoComplete="url"
+                  inputMode="url"
+                  autoFocus
+                />
+                <p className="text-xs text-muted-foreground">
+                  ポートを省略すると 8088 になります。bridge が配信するページ
+                  (http://アドレス) から開いている場合は、空欄でも構いません。
+                  トークンは保存されません (アドレスだけ次回用に保持します)。
+                </p>
+              </div>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="token">トークン</Label>
+                <Input
+                  id="token"
+                  type="password"
+                  value={directToken}
+                  onChange={(e) => setDirectToken(e.target.value)}
+                  autoComplete="off"
+                  placeholder="bridge の BRIDGE_DIRECT_TOKEN"
+                />
+              </div>
+              {loginError && (
+                <p className="text-sm text-destructive">{loginError}</p>
+              )}
+              {connHelp && (
+                <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-sm">
+                  <p className="font-medium">接続できないときの確認</p>
+                  <ul className="list-disc pl-5 text-muted-foreground [&>li]:mt-1">
+                    <li>bridge が起動していて、Web ゲートウェイ (BRIDGE_WEB_PORT) が有効かを確認してください。</li>
+                    <li>
+                      LAN 内で使う場合は、bridge が配信するページ
+                      (http://bridgeのアドレス) を開いて、そこから直接モードで
+                      つなぐのが確実です。この公開ページ (https) からは、
+                      LAN 内の平文 (http) の bridge へはブラウザの仕様
+                      (mixed content) で接続できません。
+                    </li>
+                    <li>
+                      外のネットワークからは、cloudflared 等のトンネルで
+                      bridge を https 化した URL
+                      (https://xxxx.trycloudflare.com のようなアドレス) を
+                      直接モードのアドレスに入力すると接続できます。
+                      その場合はトンネルが起動していることと、URL が
+                      最新であることを確認してください。
+                    </li>
+                  </ul>
+                </div>
+              )}
+              <Button type="submit" className="w-full" disabled={loggingIn}>
+                {loggingIn ? <Loader2 className="animate-spin" /> : <LogIn />}
+                接続
+              </Button>
+            </form>
+            ) : (
             <form onSubmit={handleLogin} className="flex flex-col gap-4">
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="server">サーバー</Label>
+                <Input
+                  id="server"
+                  value={server}
+                  onChange={(e) => setServer(e.target.value)}
+                  placeholder={
+                    STANDALONE
+                      ? '例: 203.0.113.10 / relay.example.com:8444'
+                      : '空欄ならこのページのサーバー'
+                  }
+                  autoComplete="url"
+                  inputMode="url"
+                  autoFocus={STANDALONE}
+                />
+                <p className="text-xs text-muted-foreground">
+                  ポートを省略すると 8444 になります。パスワードは保存されません
+                  (サーバーのアドレスだけ次回用に保持します)。
+                </p>
+              </div>
               <div className="flex flex-col gap-2">
                 <Label htmlFor="user">ユーザー名</Label>
                 <Input
@@ -637,7 +812,7 @@ export default function App() {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   autoComplete="username"
-                  autoFocus
+                  autoFocus={!STANDALONE}
                 />
               </div>
               <div className="flex flex-col gap-2">
@@ -653,11 +828,34 @@ export default function App() {
               {loginError && (
                 <p className="text-sm text-destructive">{loginError}</p>
               )}
+              {connHelp && (
+                <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-sm">
+                  <p className="font-medium">接続できないときの確認</p>
+                  <ul className="list-disc pl-5 text-muted-foreground [&>li]:mt-1">
+                    <li>サーバーのアドレスとポート、サーバーが起動しているかを確認してください。</li>
+                    <li>
+                      サーバーが自己署名証明書の場合は、ブラウザが接続を拒否します。
+                      サーバーの URL (https://アドレス:8444/) を別のタブで一度開き、
+                      証明書の警告画面で「詳細設定」からアクセスを進めてから、
+                      この画面に戻ってログインし直すと接続できることがあります。
+                    </li>
+                    <li>
+                      サーバーが平文 (http) の場合は、このページ (https) からは
+                      ブラウザの仕様で接続できません。公開クライアントから使うには、
+                      relay にドメインと有効な証明書が必要です
+                      (リポジトリのセルフホストガイド参照)。
+                      自己署名のままでも、サーバー自身が配信する画面
+                      (https://アドレス:8444/) からは利用できます。
+                    </li>
+                  </ul>
+                </div>
+              )}
               <Button type="submit" className="w-full" disabled={loggingIn}>
                 {loggingIn ? <Loader2 className="animate-spin" /> : <LogIn />}
                 ログイン
               </Button>
             </form>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -1059,6 +1257,7 @@ export default function App() {
           user={user}
           role={role}
           connected={connected}
+          direct={isDirectMode()}
           onReconnect={() => {
             if (deviceSerial) void connectTo(deviceSerial)
           }}
@@ -1082,6 +1281,7 @@ function SettingsView(props: {
   user: string
   role: Role
   connected: boolean
+  direct?: boolean
   onReconnect: () => void
   onLogout: () => void
 }) {
@@ -1222,10 +1422,13 @@ function SettingsView(props: {
               アカウント
             </CardTitle>
             <CardDescription>
-              {props.user} さん · 権限: {ROLE_LABEL[props.role]}
+              {props.direct
+                ? 'bridge 直接モード (トークン認証) で接続中'
+                : `${props.user} さん · 権限: ${ROLE_LABEL[props.role]}`}
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
+            {!props.direct && (
             <form onSubmit={handleChangePw} className="flex flex-col gap-3">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="pw-cur">現在のパスワード</Label>
@@ -1263,6 +1466,7 @@ function SettingsView(props: {
                 パスワードを変更
               </Button>
             </form>
+            )}
             <Separator />
             <Button variant="outline" onClick={props.onLogout}>
               <LogOut />
