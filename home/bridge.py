@@ -32,6 +32,24 @@ scrcpy-server へつなぐ。USB で複数台つないでおけば台ごとに
   WireGuard 経由の通常経路が担う) なので、信頼できる LAN の中だけで
   使うこと。トークンは推測されにくい長いランダム文字列にすること。
 
+直接 Web モード (ブラウザから bridge へ直接接続):
+  環境変数 BRIDGE_WEB_PORT を設定したときだけ、HTTP/WebSocket の
+  ゲートウェイを開く (既定は OFF、認証トークンは直接接続モードと
+  共通の BRIDGE_DIRECT_TOKEN。トークンが空なら開かない)。
+  ブラウザは生 TCP を開けないため、TCP の先頭行プロトコルの代わりに
+  relay の Web API と同じ形 (POST ではなく GET /me・/devices・
+  /preview + /ws の WebSocket) を bridge 自身が提供する。
+  あわせて Web クライアントの静的ページも配信するので、LAN 内では
+    http://<bridge の IP>:<BRIDGE_WEB_PORT>/
+  を開けば、そのまま直接モードで使える (同一オリジンの ws:// 接続)。
+  配信ページの置き場所は BRIDGE_WEB_DIR (既定はリポジトリの
+  webclient/dist)。公開ページ (https) からは平文のこのゲートウェイへ
+  mixed content で接続できないため、外から使う場合は cloudflared 等の
+  トンネルで https 化した URL をクライアントの直接モードに入れる。
+  平文である点は直接接続モードと同じなので、信頼できる範囲でのみ
+  使うこと。トンネル URL は実質公開アドレスになるため、URL と
+  トークンの両方を秘密として扱うこと。
+
 セッション (DEVICE の接続一式) が終わったら、その端末の
 accelerometer_rotation を 1 (自動回転) に戻す。クライアントが
 落ちてもブリッジ側で必ず復元される。切断直後の再接続で誤って
@@ -81,8 +99,12 @@ PC→端末 クリップボードのマルチユーザー補完:
   等価。書き込みは SDK 35 以上でのみ行い、失敗は静かに無視する。
 """
 
+import base64
+import hashlib
 import hmac
+import http.server
 import json
+import mimetypes
 import os
 import select
 import socket
@@ -91,6 +113,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER_JAR = os.path.join(HERE, "scrcpy-server")
@@ -113,6 +136,29 @@ _direct_port = os.environ.get("BRIDGE_DIRECT_PORT", "").strip()
 DIRECT_PORT = int(_direct_port) if _direct_port else None
 DIRECT_TOKEN = os.environ.get("BRIDGE_DIRECT_TOKEN", "")
 DIRECT_ENABLED = DIRECT_PORT is not None and DIRECT_TOKEN != ""
+
+# 直接 Web モード (ブラウザ向け HTTP/WebSocket ゲートウェイ)。既定は OFF で、
+# BRIDGE_WEB_PORT と BRIDGE_DIRECT_TOKEN (直接接続と共通) の両方が
+# 設定されたときだけ有効になる。待ち受けは BRIDGE_WEB_HOST で変更できる。
+WEB_HOST = os.environ.get("BRIDGE_WEB_HOST", "0.0.0.0")
+_web_port = os.environ.get("BRIDGE_WEB_PORT", "").strip()
+WEB_PORT = int(_web_port) if _web_port else None
+WEB_ENABLED = WEB_PORT is not None and DIRECT_TOKEN != ""
+
+
+def _web_dir():
+    """Web クライアントの静的ページの置き場所。無ければ None
+    (ゲートウェイは API と WebSocket だけを提供し、ルートには
+    案内ページを返す)。"""
+    env = os.environ.get("BRIDGE_WEB_DIR", "").strip()
+    if env:
+        return env if os.path.isdir(env) else None
+    for cand in (os.path.join(HERE, "..", "webclient", "dist"),
+                 os.path.join(HERE, "webclient", "dist")):
+        cand = os.path.normpath(cand)
+        if os.path.isdir(cand):
+            return cand
+    return None
 
 
 def _direct_auth_ok(line: str) -> bool:
@@ -1512,6 +1558,478 @@ def _direct_listener_thread():
     _accept_loop(dls, True)
 
 
+# --- 直接 Web モード: HTTP/WebSocket ゲートウェイ ---
+#
+# ブラウザは生 TCP を開けないため、先頭行プロトコルをそのままでは
+# 使えない。ここでは relay の Web API と同じ形の受け口を用意する:
+#   GET  /              Web クライアントの静的ページ (BRIDGE_WEB_DIR)
+#   GET  /me            Bearer トークン認証 -> 許可情報 (全端末 operator)
+#   GET  /devices       Bearer トークン認証 -> 端末一覧 (LIST と同じ JSON)
+#   GET  /preview       Bearer トークン認証 -> スクリーンショット PNG
+#   GET  /ws            WebSocket。最初のメッセージは relay と同じ
+#                       JSON {token, device, role, br, ms, audio}。
+#                       認証が通れば、仮想ソケット経由で既存の
+#                       handle_connection (DEVICE 処理) へそのまま渡す。
+# 認証トークンは直接接続モードと共通 (BRIDGE_DIRECT_TOKEN)。
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _WSConn:
+    """最小限の WebSocket サーバー実装 (標準ライブラリのみ)。
+    relay/ws.go と同じ範囲: バイナリ/テキスト、断片化の連結、
+    ping->pong、close。送信はスレッドセーフ。"""
+
+    def __init__(self, sock, rfile):
+        self.sock = sock
+        self.rfile = rfile
+        self._send_lock = threading.Lock()
+        self._closed = False
+
+    def _read_exact(self, n):
+        data = self.rfile.read(n)
+        if data is None or len(data) < n:
+            raise OSError("ws: unexpected EOF")
+        return data
+
+    def read_message(self):
+        """1メッセージ分を (opcode, bytes) で返す。切断時は (None, b"")。
+        ping には自動で pong を返し、close には close で応答する。"""
+        payload = bytearray()
+        opcode = None
+        while True:
+            hdr = self._read_exact(2)
+            fin = hdr[0] & 0x80 != 0
+            op = hdr[0] & 0x0F
+            masked = hdr[1] & 0x80 != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._read_exact(8))[0]
+            if length > 64 << 20:
+                raise OSError("ws: frame too large")
+            mask = self._read_exact(4) if masked else None
+            data = bytearray(self._read_exact(length)) if length else bytearray()
+            if mask:
+                for i in range(len(data)):
+                    data[i] ^= mask[i % 4]
+            if op == 0x9:  # ping
+                self._send_frame(0xA, bytes(data))
+                continue
+            if op == 0xA:  # pong
+                continue
+            if op == 0x8:  # close
+                self.close()
+                return None, b""
+            if opcode is None:
+                opcode = op
+            payload += data
+            if fin:
+                return opcode, bytes(payload)
+
+    def _send_frame(self, opcode, data):
+        hdr = bytearray([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            hdr.append(n)
+        elif n <= 0xFFFF:
+            hdr.append(126)
+            hdr += struct.pack(">H", n)
+        else:
+            hdr.append(127)
+            hdr += struct.pack(">Q", n)
+        with self._send_lock:
+            if self._closed:
+                raise OSError("ws: closed")
+            self.sock.sendall(bytes(hdr) + data)
+
+    def send_binary(self, data):
+        self._send_frame(0x2, data)
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode())
+
+    def close(self):
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self.sock.sendall(b"\x88\x00")  # close フレーム
+            except OSError:
+                pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _WSStreamReader:
+    """仮想ソケットのバッファ付きリーダー。handle_connection と splice が
+    使う readline / read1 だけを実装する。タイムアウト時は
+    socket.timeout (= OSError) を送出する。"""
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    def _wait_data(self, deadline):
+        o = self._owner
+        with o._cond:
+            while not o._buf and not o._eof:
+                if deadline is None:
+                    o._cond.wait()
+                else:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        raise socket.timeout("ws read timeout")
+                    o._cond.wait(remain)
+
+    def readline(self, limit=1024):
+        o = self._owner
+        deadline = None if o._timeout is None else time.monotonic() + o._timeout
+        out = bytearray()
+        while len(out) < limit:
+            self._wait_data(deadline)
+            with o._cond:
+                if not o._buf:
+                    break  # EOF
+                nl = o._buf.find(b"\n", 0, limit - len(out))
+                if nl >= 0:
+                    out += o._buf[:nl + 1]
+                    del o._buf[:nl + 1]
+                    break
+                take = min(len(o._buf), limit - len(out))
+                out += o._buf[:take]
+                del o._buf[:take]
+                if take == 0:
+                    break
+        return bytes(out)
+
+    def read1(self, n):
+        o = self._owner
+        deadline = None if o._timeout is None else time.monotonic() + o._timeout
+        self._wait_data(deadline)
+        with o._cond:
+            if not o._buf:
+                return b""
+            take = min(len(o._buf), n)
+            out = bytes(o._buf[:take])
+            del o._buf[:take]
+            return out
+
+
+class _WSClientSocket:
+    """handle_connection から見て通常の TCP ソケットのように振る舞う
+    WebSocket アダプタ。受信した WS バイナリをバイトストリームとして
+    蓄え、sendall は WS バイナリフレームとして送る。
+    preload には DEVICE 行を入れておき、既存の先頭行ディスパッチを
+    そのまま再利用する (認証はゲートウェイ側で済ませているため、
+    relay が WireGuard 接続を信頼するのと同じ位置づけ)。"""
+
+    def __init__(self, ws: _WSConn, preload: bytes):
+        self._ws = ws
+        self._buf = bytearray(preload)
+        self._cond = threading.Condition()
+        self._eof = False
+        self._timeout = None
+        self._closed = False
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        try:
+            while True:
+                op, data = self._ws.read_message()
+                if op is None:
+                    break
+                if op in (0x1, 0x2) and data:
+                    with self._cond:
+                        self._buf += data
+                        self._cond.notify_all()
+        except OSError:
+            pass
+        with self._cond:
+            self._eof = True
+            self._cond.notify_all()
+
+    # --- ソケット風 API (handle_connection / splice / DeviceSession が使う) ---
+    def settimeout(self, t):
+        self._timeout = t
+
+    def makefile(self, mode):
+        return _WSStreamReader(self)
+
+    def sendall(self, data):
+        if self._closed:
+            raise OSError("ws client closed")
+        self._ws.send_binary(data)
+
+    def shutdown(self, how):
+        self.close()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        with self._cond:
+            self._eof = True
+            self._cond.notify_all()
+        self._ws.close()
+
+    def wait_closed(self):
+        """セッション側 (splice / teardown / 待ち期限切れ) でこのアダプタが
+        閉じられるまで待つ。DEVICE 接続では handle_connection が即座に
+        返ってくるが、実セッションは splice スレッドで続くため、
+        ゲートウェイ側はここで寿命を見届ける。"""
+        with self._cond:
+            while not self._closed:
+                self._cond.wait(1.0)
+
+
+def _web_screencap_png(serial: str):
+    """プレビュー用スクリーンショット (SNAP と同じ取得方法)。"""
+    try:
+        r = subprocess.run(
+            ["adb", "-s", serial, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=10,
+        )
+        if r.returncode == 0 and r.stdout:
+            return r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+_WEB_NOTICE_HTML = """<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<title>android-remote bridge</title></head>
+<body style="font-family: sans-serif; margin: 2em; line-height: 1.7">
+<h1>android-remote bridge Web ゲートウェイ</h1>
+<p>Web クライアントのファイルが見つからないため、API と WebSocket
+だけが有効です。リポジトリの <code>webclient/dist</code> を置くか、
+環境変数 <code>BRIDGE_WEB_DIR</code> で場所を指定してください。</p>
+</body></html>
+"""
+
+
+class _WebGatewayHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "android-remote-bridge"
+
+    def log_message(self, fmt, *args):  # アクセスログは bridge の流儀で抑制
+        pass
+
+    # ---------- 共通 ----------
+    def _cors(self):
+        origin = self.headers.get("Origin")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Authorization, Content-Type")
+            self.send_header("Access-Control-Max-Age", "86400")
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _authed(self):
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            return hmac.compare_digest(auth[7:], DIRECT_TOKEN)
+        return False
+
+    def _require_auth(self):
+        if self._authed():
+            return True
+        self._send(401, json.dumps({"error": "unauthorized"}))
+        return False
+
+    # ---------- HTTP ----------
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        self._send(404, json.dumps({"error": "not found"}))
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/ws":
+            self._handle_ws()
+            return
+        if path == "/me":
+            if not self._require_auth():
+                return
+            devices = {d["serial"]: "operator" for d in list_devices()}
+            self._send(200, json.dumps({
+                "user": "direct", "admin": False, "role": "user",
+                "devices": devices,
+            }))
+            return
+        if path == "/devices":
+            if not self._require_auth():
+                return
+            self._send(200, json.dumps(list_devices()))
+            return
+        if path == "/preview":
+            if not self._require_auth():
+                return
+            serial = urllib.parse.parse_qs(parsed.query).get("device", [""])[0]
+            if not serial:
+                devs = [d for d in list_devices() if d["state"] == "device"]
+                serial = devs[0]["serial"] if devs else ""
+            png = _web_screencap_png(serial) if serial else None
+            if png is None:
+                self._send(502, json.dumps({"error": "screencap failed"}))
+                return
+            self._send(200, png, "image/png")
+            return
+        self._serve_static(path)
+
+    def _serve_static(self, path):
+        webdir = _web_dir()
+        if webdir is None:
+            if path in ("/", ""):
+                self._send(200, _WEB_NOTICE_HTML, "text/html; charset=utf-8")
+            else:
+                self._send(404, json.dumps({"error": "not found"}))
+            return
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        full = os.path.normpath(os.path.join(webdir, rel))
+        if not full.startswith(os.path.abspath(webdir)):
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        if not os.path.isfile(full):
+            # SPA のため、拡張子のないパスは index.html に寄せる
+            if "." not in os.path.basename(rel):
+                full = os.path.join(webdir, "index.html")
+            if not os.path.isfile(full):
+                self._send(404, json.dumps({"error": "not found"}))
+                return
+        try:
+            with open(full, "rb") as f:
+                data = f.read()
+        except OSError:
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        if full.endswith(".js"):
+            ctype = "text/javascript; charset=utf-8"
+        elif full.endswith(".html"):
+            ctype = "text/html; charset=utf-8"
+        elif full.endswith(".css"):
+            ctype = "text/css; charset=utf-8"
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if os.path.basename(full) in ("index.html", "version.json"):
+            self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ---------- WebSocket ----------
+    def _handle_ws(self):
+        if self.headers.get("Upgrade", "").lower() != "websocket":
+            self._send(400, json.dumps({"error": "not websocket"}))
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            self._send(400, json.dumps({"error": "missing key"}))
+            return
+        accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        self.close_connection = True
+        raw = self.connection
+        raw.sendall((
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+        ws = _WSConn(raw, self.rfile)
+        addr = self.client_address
+        try:
+            raw.settimeout(5)
+            op, msg = ws.read_message()
+            if op is None:
+                return
+            hello = {}
+            if op == 0x1:
+                try:
+                    hello = json.loads(msg.decode("utf-8", "replace"))
+                except ValueError:
+                    hello = {}
+            token = hello.get("token") or (msg.decode("utf-8", "replace")
+                                           if op == 0x1 else "")
+            if not token or not hmac.compare_digest(str(token), DIRECT_TOKEN):
+                print(f"bridge: Web ゲートウェイの認証失敗 {addr}", flush=True)
+                return
+            role = hello.get("role")
+            if role not in ("video", "control", "audio"):
+                return
+            device = hello.get("device") or "-"
+
+            def _num(key, default="-"):
+                v = hello.get(key)
+                return str(v) if isinstance(v, int) and v > 0 else default
+
+            audio = "1" if hello.get("audio") else "0"
+            line = (f"DEVICE {device} {role} {_num('br')} {_num('ms')} "
+                    f"{audio}\n").encode()
+            raw.settimeout(None)
+            print(f"bridge: Web 接続 {addr} -> {device} ({role})", flush=True)
+            adapter = _WSClientSocket(ws, line)
+            handle_connection(adapter, addr, direct=False)
+            # DEVICE の場合、実セッションは splice スレッドで続いており、
+            # ソケットの寿命はセッション側が管理する (終了時に splice が
+            # client を閉じる)。ここで先に WS を閉じると映像が即切れる
+            # ため、アダプタが閉じられるまで待つ。
+            adapter.wait_closed()
+        except OSError:
+            pass
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
+def _web_gateway_thread():
+    """直接 Web モードのゲートウェイ。直接リスナーと同様、通常リスナーの
+    bind リトライに巻き込まれないよう独立スレッドで起動する。"""
+    while True:
+        try:
+            httpd = http.server.ThreadingHTTPServer((WEB_HOST, WEB_PORT),
+                                                    _WebGatewayHandler)
+            break
+        except OSError as e:
+            print(f"bridge: Web ゲートウェイの bind 失敗 ({e})、5秒後に再試行",
+                  flush=True)
+            time.sleep(5)
+    httpd.daemon_threads = True
+    webdir = _web_dir()
+    print(f"bridge: Web ゲートウェイ http://{WEB_HOST}:{WEB_PORT}/ で待受中"
+          f" (トークン認証、配信ページ: {webdir or 'なし (API のみ)'})",
+          flush=True)
+    httpd.serve_forever()
+
+
 def main():
     threading.Thread(target=presence_watchdog, daemon=True).start()
     if DIRECT_PORT is not None and not DIRECT_TOKEN:
@@ -1519,6 +2037,11 @@ def main():
               "空のため、直接接続モードは無効です", flush=True)
     if DIRECT_ENABLED:
         threading.Thread(target=_direct_listener_thread, daemon=True).start()
+    if WEB_PORT is not None and not DIRECT_TOKEN:
+        print("bridge: BRIDGE_WEB_PORT が設定されていますが BRIDGE_DIRECT_TOKEN が"
+              "空のため、Web ゲートウェイは無効です", flush=True)
+    if WEB_ENABLED:
+        threading.Thread(target=_web_gateway_thread, daemon=True).start()
     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     # 再起動直後は WireGuard のアドレスがまだ無いことがあるので、
