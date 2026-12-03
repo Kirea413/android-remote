@@ -2690,7 +2690,9 @@ static void draw_sidebar(int winW, int H) {
     int y = 14;
     draw_icon(IC_SMARTPHONE, X + 8, y + 11, 17, COL_TEXT);
     draw_text_vcenter(X + 22, y + 11, "android-remote", font15, COL_TEXT, 0);
-    y += 38;
+    y += 30;
+    ui_mode_switcher(OX + 252 - 14 - 118, y);
+    y += 40;
     int bx = X;
     bx += ui_badge(bx, y + 10, session_alive ? "接続中" : "切断", session_alive, session_alive) + 6;
     if (video_w > 0 && session_alive) {
@@ -2789,13 +2791,11 @@ static void draw_sidebar(int winW, int H) {
     section_label(X + 2, y, "設定");
     y += 22;
     {
-        /* 表示モード切替はここに集約 (旧ヘッダのアイコン列は廃止)。
-           クリックで次のモードへ巡回する */
-        static const char *mode_names[4] = {"サイドバー", "フローティング", "コンソール", "右サイドバー"};
+        /* テーマ切替は設定の一番上 (スクロールなしで届く位置に) */
         char lbl[96];
-        snprintf(lbl, sizeof lbl, "表示モード: %s", mode_names[ui_mode]);
-        SDL_Rect tm = {X, y, W, 36};
-        ui_button(tm, IC_PANEL_LEFT, lbl, 0, ACT_MODE, (ui_mode + 1) % 4);
+        snprintf(lbl, sizeof lbl, "テーマ: %s", theme_pref_name());
+        SDL_Rect tt = {X, y, W, 36};
+        ui_button(tt, IC_MONITOR, lbl, 0, ACT_THEME, 0);
         y += 38;
     }
     SDL_Rect t1 = {X, y, W, 36};
@@ -2817,11 +2817,6 @@ static void draw_sidebar(int winW, int H) {
     ui_toggle_row(t6, IC_SMARTPHONE, "端末の画面も回す", ui_rotate_device, ACT_TOG_ROTDEV);
     y += 38;
     {
-        char lbl[96];
-        snprintf(lbl, sizeof lbl, "外観: %s", theme_pref_name());
-        SDL_Rect t7 = {X, y, W, 36};
-        ui_button(t7, IC_MONITOR, lbl, 0, ACT_THEME, 0);
-        y += 38;
         SDL_Rect t8 = {X, y, W, 36};
         ui_button(t8, IC_REFRESH, upd_button_label(),
                   upd_state == UPD_AVAILABLE ? 2 : 0, ACT_UPDATE, 0);
@@ -2854,6 +2849,7 @@ static void draw_console(int W, int H) {
     int y = 14;
     draw_icon(IC_GAUGE, X + 8, y + 11, 16, COL_TEXT);
     draw_text_vcenter(X + 22, y + 11, "コンソール", font15, COL_TEXT, 0);
+    ui_mode_switcher(W - 14 - 118, y);
     y += 42;
 
     /* デバイスカード */
@@ -2941,6 +2937,14 @@ static void draw_console(int W, int H) {
     draw_text(X + 14, y + 132, "変更すると再接続して適用します", font12, COL_FAINT, 0);
     y += 180;
 
+    {
+        /* テーマ切替は設定群の一番上に (サイドバーと同仕様) */
+        char lbl[96];
+        snprintf(lbl, sizeof lbl, "テーマ: %s", theme_pref_name());
+        SDL_Rect tt = {X, y, CW, 36};
+        ui_button(tt, IC_MONITOR, lbl, 0, ACT_THEME, 0);
+        y += 38;
+    }
     SDL_Rect t1 = {X, y, CW, 36};
     ui_toggle_row(t1, IC_MONITOR, "端末画面", ui_disp_on, ACT_TOG_DISP);
     y += 38;
@@ -2960,20 +2964,6 @@ static void draw_console(int W, int H) {
     ui_toggle_row(t6, IC_SMARTPHONE, "端末の画面も回す", ui_rotate_device, ACT_TOG_ROTDEV);
     y += 38;
     {
-        /* 表示モード切替は設定に集約 (サイドバーと同仕様) */
-        static const char *mode_names[4] = {"サイドバー", "フローティング", "コンソール", "右サイドバー"};
-        char lbl[96];
-        snprintf(lbl, sizeof lbl, "表示モード: %s", mode_names[ui_mode]);
-        SDL_Rect tm = {X, y, CW, 36};
-        ui_button(tm, IC_PANEL_LEFT, lbl, 0, ACT_MODE, (ui_mode + 1) % 4);
-        y += 38;
-    }
-    {
-        char lbl[96];
-        snprintf(lbl, sizeof lbl, "外観: %s", theme_pref_name());
-        SDL_Rect t7 = {X, y, CW, 36};
-        ui_button(t7, IC_MONITOR, lbl, 0, ACT_THEME, 0);
-        y += 38;
         SDL_Rect t8 = {X, y, CW, 36};
         ui_button(t8, IC_REFRESH, upd_button_label(),
                   upd_state == UPD_AVAILABLE ? 2 : 0, ACT_UPDATE, 0);
@@ -3657,7 +3647,7 @@ static void do_action(int action, int arg) {
             theme_refresh();
             save_theme_pref();
             char m[96];
-            snprintf(m, sizeof m, "外観: %s%s", theme_pref_name(),
+            snprintf(m, sizeof m, "テーマ: %s%s", theme_pref_name(),
                      g_theme_pref == 0 ? (g_os_dark ? " (ダーク)" : " (ライト)") : "");
             set_status(m);
             break;
