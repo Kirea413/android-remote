@@ -53,6 +53,7 @@
 #include "icons.h"
 #include "cursors.h"
 #include "version.h" /* APP_VERSION / UPDATE_REPO の単一の出所 */
+#include "ime_state.h" /* 半角/全角 (IME サブタイプ) の状態判定 */
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -337,6 +338,8 @@ typedef struct {
     int battery;        /* 残量 % (has_battery のときだけ有効) */
     bool charging;      /* 充電中 (満充電含む) */
     bool has_battery;   /* 中継の LIST に battery が含まれていたか */
+    int ime_hash;       /* IME サブタイプのハッシュ (has_ime_hash のときだけ有効) */
+    bool has_ime_hash;  /* 端末情報に ime_hash が含まれていたか */
 } DevInfo;
 #define MAX_DEVICES 8
 static DevInfo g_devices[MAX_DEVICES];
@@ -389,6 +392,11 @@ static void parse_devices_json(const char *data, size_t len) {
             d->battery = batt;
             bool chg = false;
             if (json_bool_in(p, obj_end, "\"charging\"", &chg)) d->charging = chg;
+        }
+        int ihash = 0;
+        if (json_num_in(p, obj_end, "\"ime_hash\"", &ihash)) {
+            d->has_ime_hash = true;
+            d->ime_hash = ihash;
         }
         if (d->serial[0]) g_num_devices++;
         p += 9;
@@ -943,6 +951,14 @@ static int audio_thread(void *arg) {
 static char g_host[256], g_token[129];
 static int g_https_port = 8444, g_tcp_port = 8443;
 static char g_cur_serial[128] = "";
+/* 半角/全角の推定状態 (実状態が無いときに使う。詳細は UI 節の
+   ime_effective_state を参照)。端末切替・セッション開始でリセット */
+static ImeState g_ime_estimate = IME_UNKNOWN;
+static char g_ime_estimate_serial[128] = "";
+static void ime_reset_estimate(void) {
+    g_ime_estimate = IME_UNKNOWN;
+    g_ime_estimate_serial[0] = 0;
+}
 static char g_adb_path[512] = ""; /* find_adb が設定 (adb 節) */
 static bool run_adb_cmd(const char *path, const char *args);
 /* 端末回転の依頼状態。回転の実行は家の PC のブリッジ側 (中継の
@@ -1306,6 +1322,8 @@ static int sess_worker(void *unused) {
 }
 
 static void request_session(const char *serial) {
+    /* 端末切替・セッション開始では半角/全角の推定を持ち越さない */
+    ime_reset_estimate();
     if (!sess_mu) {
         sess_mu = SDL_CreateMutex();
         SDL_CreateThread(sess_worker, "sess", NULL);
@@ -2375,6 +2393,59 @@ static const DevInfo *find_device(const char *serial) {
     return NULL;
 }
 
+/* ---------- 半角/全角の状態表示 ----------
+   実状態 (bridge が載せる ime_hash 由来) があればそれを表示し、
+   無ければトグル操作から反転させた推定状態を表示する。どちらも
+   無ければ「不明」として嘘を付かない。推定は端末ごとに持ち、
+   端末切替・セッション開始 (request_session) でリセットする */
+static Uint32 g_ime_fetch_due = 0; /* 0 以外: この時刻に端末情報を前倒し取得する */
+
+/* 現在の端末の実状態 (ハッシュ由来)。判定できなければ IME_UNKNOWN */
+static ImeState ime_real_state(void) {
+    const DevInfo *d = find_device(g_cur_serial);
+    if (d && d->has_ime_hash) return ime_state_from_hash(d->ime_hash);
+    return IME_UNKNOWN;
+}
+
+/* 表示に使う状態: 実状態 > 推定状態 > 不明 */
+static ImeState ime_effective_state(void) {
+    ImeState real = ime_real_state();
+    if (real != IME_UNKNOWN) return real;
+    if (g_cur_serial[0] &&
+        strcmp(g_ime_estimate_serial, g_cur_serial) == 0)
+        return g_ime_estimate;
+    return IME_UNKNOWN;
+}
+
+/* 操作ボタン用ラベル ("半角/全角：日本語" 等) */
+static void zenhan_label(char *out, size_t cap) {
+    snprintf(out, cap, "半角/全角：%s",
+             ime_state_short(ime_effective_state()));
+}
+
+/* 半角/全角トグルの実行 (ボタン・F4・物理キー共通)。
+   KEYCODE_ZENKAKU_HANKAKU=211 を送り (85 はメディア再生/停止なので
+   不可)、推定状態を反転させてステータスに表示する。約1.5秒後に
+   端末情報を前倒し取得し、実状態で表示を上書き・訂正できるように
+   する (メインループが g_ime_fetch_due を見る) */
+static void do_zenhan(void) {
+    ImeState before = ime_effective_state();
+    send_key_tap(211);
+    ImeState after = ime_state_toggled(before);
+    if (after != IME_UNKNOWN) {
+        g_ime_estimate = after;
+        snprintf(g_ime_estimate_serial, sizeof g_ime_estimate_serial,
+                 "%s", g_cur_serial);
+        char msg[96];
+        snprintf(msg, sizeof msg, "%sに切り替えました",
+                 ime_state_long(after));
+        set_status(msg);
+    } else {
+        set_status("半角/全角を切り替えました");
+    }
+    g_ime_fetch_due = SDL_GetTicks() + 1500;
+}
+
 /* デバイスドロップダウン (B/C用)。(ax, ay) の下に開く */
 static void draw_dropdown(int ax, int ay) {
     int w = 248;
@@ -2824,9 +2895,12 @@ static void draw_sidebar(int winW, int H) {
         {IC_ROTATE_CW, "画面回転", ACT_ROTATE},
         {IC_ARROW_LEFT_RIGHT, "半角/全角", ACT_ZENHAN},
     };
+    char zen_label[64];
+    zenhan_label(zen_label, sizeof zen_label);
     for (int i = 0; i < (int)(sizeof ops / sizeof ops[0]); i++) {
         SDL_Rect row = {X, y, W, 36};
-        ui_button(row, ops[i].icon, ops[i].label, 0, ops[i].act, 0);
+        const char *label = ops[i].act == ACT_ZENHAN ? zen_label : ops[i].label;
+        ui_button(row, ops[i].icon, label, 0, ops[i].act, 0);
         y += 38;
     }
     y += 6;
@@ -2949,12 +3023,15 @@ static void draw_console(int W, int H) {
         {IC_ARROW_LEFT_RIGHT, "半角/全角", ACT_ZENHAN},
         {IC_LOCK, "ロック解除", ACT_UNLOCK},
     };
+    char zen_label[64];
+    zenhan_label(zen_label, sizeof zen_label);
     for (int i = 0; i < 6; i++) {
         SDL_Rect cell = {X + (i % 2) * (CW / 2 + 4) - (i % 2 ? 2 : 0), y + (i / 2) * 64, CW / 2 - 4, 58};
         fill_pc(cell, 10, P.raised);
         if (ui_hover(cell)) fill_pa(cell, 10, P.veil, 30);
         draw_icon(gops[i].icon, cell.x + cell.w / 2, cell.y + 20, 18, COL_TEXT);
-        draw_text(cell.x + cell.w / 2, cell.y + 34, gops[i].label, font12, COL_TEXT, 1);
+        const char *label = gops[i].act == ACT_ZENHAN ? zen_label : gops[i].label;
+        draw_text(cell.x + cell.w / 2, cell.y + 34, label, font12, COL_TEXT, 1);
         add_hit(cell, gops[i].act, 0);
     }
     y += 200;
@@ -3753,7 +3830,7 @@ static void do_action(int action, int arg) {
         case ACT_BACK: send_back(); break;
         case ACT_HOME: send_key_tap(3); break;
         case ACT_POWER: send_key_tap(26); break;
-        case ACT_ZENHAN: send_key_tap(211); break;  /* KEYCODE_ZENKAKU_HANKAKU=211: 端末IMEの半角/全角切替 (85はメディア再生/停止なので不可) */
+        case ACT_ZENHAN: do_zenhan(); break;
         case ACT_TEXT:
             ui_text_secret = false;
             ui_text_open = true;
@@ -5312,7 +5389,13 @@ int main(int argc, char **argv) {
                         if (jis_translate(e.key.keysym.scancode,
                                           (m & KMOD_SHIFT) != 0, &tc)) {
                             translated = true;
-                            if (tc == -2) kc = 211; /* 半角/全角キー */
+                            if (tc == -2) {
+                                /* 半角/全角キー: ボタンと同じ経路を通し、
+                                   推定状態の反転とステータス表示も揃える。
+                                   キーアップでは送らず、押下で tap を送る */
+                                if (down) do_zenhan();
+                                kc = -1;
+                            }
                             else if (tc > 0)
                                 kc = android_keycode_m((SDL_Keycode)tc, &need_shift);
                             /* tc == 0 は文字が出ない組合せなので送らない */
@@ -5365,6 +5448,13 @@ int main(int argc, char **argv) {
             prev_frames = stat_frames;
             prev_bytes = stat_bytes;
             stat_tick = now;
+        }
+        /* 半角/全角トグル後の前倒し更新 (約1.5秒後): 実状態を取得して
+           推定表示を上書き・訂正する */
+        if (g_ime_fetch_due && (int32_t)(now - g_ime_fetch_due) >= 0) {
+            g_ime_fetch_due = 0;
+            dev_refresh_tick = now;
+            fetch_devices(g_host, g_https_port, g_token);
         }
         /* 端末一覧の定期更新 (15秒ごと)。バッテリー残量などの変化を
            操作中でもサイドバーやカードへ反映するため。中継側にも
