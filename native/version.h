@@ -12,7 +12,7 @@
 #ifndef AR_VERSION_H
 #define AR_VERSION_H
 
-#define APP_VERSION "1.2.3"
+#define APP_VERSION "1.2.4"
 #define APP_NAME "android-remote"
 
 /* TODO: 実リポジトリを作ったら "OWNER/android-remote" を実名に変える */

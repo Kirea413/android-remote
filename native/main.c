@@ -2690,9 +2690,7 @@ static void draw_sidebar(int winW, int H) {
     int y = 14;
     draw_icon(IC_SMARTPHONE, X + 8, y + 11, 17, COL_TEXT);
     draw_text_vcenter(X + 22, y + 11, "android-remote", font15, COL_TEXT, 0);
-    y += 30;
-    ui_mode_switcher(OX + 252 - 14 - 118, y);
-    y += 40;
+    y += 38;
     int bx = X;
     bx += ui_badge(bx, y + 10, session_alive ? "接続中" : "切断", session_alive, session_alive) + 6;
     if (video_w > 0 && session_alive) {
@@ -2790,6 +2788,16 @@ static void draw_sidebar(int winW, int H) {
     y += 6;
     section_label(X + 2, y, "設定");
     y += 22;
+    {
+        /* 表示モード切替はここに集約 (旧ヘッダのアイコン列は廃止)。
+           クリックで次のモードへ巡回する */
+        static const char *mode_names[4] = {"サイドバー", "フローティング", "コンソール", "右サイドバー"};
+        char lbl[96];
+        snprintf(lbl, sizeof lbl, "表示モード: %s", mode_names[ui_mode]);
+        SDL_Rect tm = {X, y, W, 36};
+        ui_button(tm, IC_PANEL_LEFT, lbl, 0, ACT_MODE, (ui_mode + 1) % 4);
+        y += 38;
+    }
     SDL_Rect t1 = {X, y, W, 36};
     ui_toggle_row(t1, IC_MONITOR, "端末画面", ui_disp_on, ACT_TOG_DISP);
     y += 38;
@@ -2846,7 +2854,6 @@ static void draw_console(int W, int H) {
     int y = 14;
     draw_icon(IC_GAUGE, X + 8, y + 11, 16, COL_TEXT);
     draw_text_vcenter(X + 22, y + 11, "コンソール", font15, COL_TEXT, 0);
-    ui_mode_switcher(W - 14 - 118, y);
     y += 42;
 
     /* デバイスカード */
@@ -2952,6 +2959,15 @@ static void draw_console(int W, int H) {
     SDL_Rect t6 = {X, y, CW, 36};
     ui_toggle_row(t6, IC_SMARTPHONE, "端末の画面も回す", ui_rotate_device, ACT_TOG_ROTDEV);
     y += 38;
+    {
+        /* 表示モード切替は設定に集約 (サイドバーと同仕様) */
+        static const char *mode_names[4] = {"サイドバー", "フローティング", "コンソール", "右サイドバー"};
+        char lbl[96];
+        snprintf(lbl, sizeof lbl, "表示モード: %s", mode_names[ui_mode]);
+        SDL_Rect tm = {X, y, CW, 36};
+        ui_button(tm, IC_PANEL_LEFT, lbl, 0, ACT_MODE, (ui_mode + 1) % 4);
+        y += 38;
+    }
     {
         char lbl[96];
         snprintf(lbl, sizeof lbl, "外観: %s", theme_pref_name());
@@ -3214,8 +3230,12 @@ static void render_frame(int W, int H) {
     g_fit.w = (int)(vw * scale); g_fit.h = (int)(vh * scale);
     g_fit.x = g_stage.x + (g_stage.w - g_fit.w) / 2;
     g_fit.y = g_stage.y + (g_stage.h - g_fit.h) / 2;
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-    SDL_RenderFillRect(renderer, &g_stage);
+    /* 映像のレターボックスだけは黒 (テーマ共通)。未接続時はステージも
+       テーマ背景のままにする (ライト外観で真っ黒になるのを防ぐ) */
+    if (session_alive || ui_switching) {
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderFillRect(renderer, &g_stage);
+    }
     if (video_texture && (session_alive || ui_switching)) {
         if (ui_rotate == 0) {
             SDL_RenderCopy(renderer, video_texture, NULL, &g_fit);
