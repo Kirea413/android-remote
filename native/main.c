@@ -569,6 +569,48 @@ static void send_text(const char *text) {
    端末側 IME (Gboard 等) が keycode + metastate から文字を決めるので、
    記号は US 配列の物理キー位置に寄せる。これが無いと '-' (伸ばし棒) や
    '、' '。' の元になる ',' '.' などが丸ごと落ちて入力できなかった */
+/* OS のキーボードレイアウトが日本語 (JIS) か。Windows のみ判定する。
+   他 OS では SDL がレイアウト通りの keysym を返すので変換は要らない */
+static bool jis_layout_active(void) {
+#ifdef _WIN32
+    return LOWORD((DWORD)(uintptr_t)GetKeyboardLayout(0)) == 0x0411;
+#else
+    return false;
+#endif
+}
+
+/* JIS 配列で意図した文字をスキャンコード (物理位置) + Shift 状態から引く。
+   SDL は OEM キーの keysym を US 基準で返す (日本語配列の Shift+; は本来
+   '+' だが SDLK_SEMICOLON になる) うえ、端末側 (Gboard) も US 配列で
+   文字を決めるため、そのまま送ると別の文字になる。ここで意図した文字に
+   直してから、文字→キーコード表 (android_keycode_m) に通す。
+   変換対象なら true。*out は文字 (SDL_Keycode 値)、0 は「その組合せでは
+   文字が出ない」(JIS の Shift+0)、-2 は半角/全角キー。対象外 (英字・
+   数字の無印など keysym 経路と一致するもの) は false */
+static bool jis_translate(SDL_Scancode scan, bool shift, int *out) {
+    if (!jis_layout_active()) return false;
+    switch (scan) {
+        case SDL_SCANCODE_GRAVE: *out = -2; return true;
+        case SDL_SCANCODE_2: if (shift) { *out = '"'; return true; } break;
+        case SDL_SCANCODE_6: if (shift) { *out = '&'; return true; } break;
+        case SDL_SCANCODE_7: if (shift) { *out = '\''; return true; } break;
+        case SDL_SCANCODE_8: if (shift) { *out = '('; return true; } break;
+        case SDL_SCANCODE_9: if (shift) { *out = ')'; return true; } break;
+        case SDL_SCANCODE_0: if (shift) { *out = 0; return true; } break;
+        case SDL_SCANCODE_MINUS: if (shift) { *out = '='; return true; } break;
+        case SDL_SCANCODE_EQUALS: *out = shift ? '~' : '^'; return true;
+        case SDL_SCANCODE_LEFTBRACKET: *out = shift ? '`' : '@'; return true;
+        case SDL_SCANCODE_RIGHTBRACKET: *out = shift ? '{' : '['; return true;
+        case SDL_SCANCODE_BACKSLASH: *out = shift ? '}' : ']'; return true;
+        case SDL_SCANCODE_SEMICOLON: if (shift) { *out = '+'; return true; } break;
+        case SDL_SCANCODE_APOSTROPHE: *out = shift ? '*' : ':'; return true;
+        case SDL_SCANCODE_INTERNATIONAL1: *out = shift ? '_' : '\\'; return true;
+        case SDL_SCANCODE_INTERNATIONAL3: *out = shift ? '|' : '\\'; return true;
+        default: break;
+    }
+    return false;
+}
+
 static int android_keycode_m(SDL_Keycode k, int *shift) {
     *shift = 0;
     if (k >= SDLK_a && k <= SDLK_z) return 29 + (k - SDLK_a);
@@ -5259,14 +5301,33 @@ int main(int argc, char **argv) {
                         else send_back();
                     }
                 } else {
+                    Uint16 m = e.key.keysym.mod;
                     int need_shift = 0;
-                    int kc = android_keycode_m(sym, &need_shift);
+                    int kc = -1;
+                    bool translated = false;
+                    /* JIS 配列: 物理位置から意図した文字を復元する。
+                       Ctrl/Alt/GUI 併用時はショートカット優先で変換しない */
+                    if (!(m & (KMOD_CTRL | KMOD_ALT | KMOD_GUI))) {
+                        int tc = 0;
+                        if (jis_translate(e.key.keysym.scancode,
+                                          (m & KMOD_SHIFT) != 0, &tc)) {
+                            translated = true;
+                            if (tc == -2) kc = 211; /* 半角/全角キー */
+                            else if (tc > 0)
+                                kc = android_keycode_m((SDL_Keycode)tc, &need_shift);
+                            /* tc == 0 は文字が出ない組合せなので送らない */
+                        }
+                    }
+                    if (!translated) kc = android_keycode_m(sym, &need_shift);
                     if (kc >= 0) {
-                        Uint16 m = e.key.keysym.mod;
                         uint32_t meta = 0;
-                        if ((m & KMOD_SHIFT) || need_shift) meta |= 0x1 | 0x40;  /* SHIFT_ON|LEFT */
-                        if (m & KMOD_CTRL) meta |= 0x1000 | 0x2000;              /* CTRL_ON|LEFT */
-                        if (m & KMOD_ALT) meta |= 0x2 | 0x10;                    /* ALT_ON|LEFT */
+                        /* 変換時は変換先の組合せが要る Shift だけを付ける
+                           (物理 Shift をそのまま付けると文字が化ける) */
+                        bool shift = translated ? (need_shift != 0)
+                                                : ((m & KMOD_SHIFT) || need_shift);
+                        if (shift) meta |= 0x1 | 0x40;              /* SHIFT_ON|LEFT */
+                        if (m & KMOD_CTRL) meta |= 0x1000 | 0x2000;  /* CTRL_ON|LEFT */
+                        if (m & KMOD_ALT) meta |= 0x2 | 0x10;        /* ALT_ON|LEFT */
                         send_key_meta(down ? 0 : 1, (uint32_t)kc, meta);
                     }
                 }
